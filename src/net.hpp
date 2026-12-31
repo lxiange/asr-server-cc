@@ -21,6 +21,31 @@ struct ParsedUrl {
 
 ParsedUrl parse_url(std::string_view url);
 
+// Pure-C++ RFC 1035 DNS stub resolver (FTLC's embedded Linux libc getaddrinfo() only reads
+// /etc/hosts and numeric IPs, so we resolve A/AAAA directly against /etc/resolv.conf).
+namespace dns {
+
+struct ResolvedAddr {
+    uint8_t addr[16]{};
+    int family = 0; // AF_INET (4 bytes) or AF_INET6 (16 bytes)
+};
+
+struct DnsAnswer {
+    std::vector<ResolvedAddr> addrs;
+    std::string cname;
+    uint32_t min_ttl = 60;
+    uint8_t rcode = 0;
+    bool truncated = false;
+};
+
+std::vector<uint8_t> build_query(uint16_t txid, std::string_view host, uint16_t qtype);
+std::optional<DnsAnswer> parse_response(const uint8_t* pkt, size_t len, uint16_t expected_txid);
+std::vector<ResolvedAddr> parse_hosts(std::string_view content, std::string_view host);
+std::vector<ResolvedAddr> parse_resolv_conf(std::string_view content);
+std::vector<ResolvedAddr> resolve(const std::string& host, int timeout_ms = 5000);
+
+} // namespace dns
+
 using Headers = std::vector<std::pair<std::string, std::string>>;
 
 class TlsStream {

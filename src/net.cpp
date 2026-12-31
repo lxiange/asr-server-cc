@@ -10,6 +10,7 @@
 #include <psa/crypto.h>
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -199,17 +200,12 @@ void set_nonblocking(int fd, bool nb) {
 }
 
 int tcp_connect_timeout(const std::string& host, uint16_t port, int timeout_ms) {
-    struct addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    struct addrinfo* res = nullptr;
-    std::string port_str = std::to_string(port);
     auto t_dns = std::chrono::steady_clock::now();
-    int rc = ::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res);
-    trace("net: dns %s took %.1fms", host.c_str(),
+    auto addrs = dns::resolve(host, std::min(timeout_ms, 5000));
+    trace("net: dns %s (%zu addr) took %.1fms", host.c_str(), addrs.size(),
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dns).count());
-    if (rc != 0 || !res) {
-        throw std::runtime_error("DNS 解析失败: " + host + " (" + ::gai_strerror(rc) + ")");
+    if (addrs.empty()) {
+        throw std::runtime_error("DNS 解析失败: " + host);
     }
 
     int64_t deadline = steady_now_ms() + timeout_ms;
@@ -217,8 +213,26 @@ int tcp_connect_timeout(const std::string& host, uint16_t port, int timeout_ms) 
     int last_err = 0;
     int connected_fd = -1;
 
-    for (struct addrinfo* p = res; p != nullptr; p = p->ai_next) {
-        int fd = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+    for (const auto& a : addrs) {
+        struct sockaddr_storage ss{};
+        socklen_t slen = 0;
+        if (a.family == AF_INET) {
+            auto* sin = reinterpret_cast<struct sockaddr_in*>(&ss);
+            sin->sin_family = AF_INET;
+            sin->sin_port = htons(port);
+            std::memcpy(&sin->sin_addr, a.addr, 4);
+            slen = sizeof(struct sockaddr_in);
+        } else if (a.family == AF_INET6) {
+            auto* sin6 = reinterpret_cast<struct sockaddr_in6*>(&ss);
+            sin6->sin6_family = AF_INET6;
+            sin6->sin6_port = htons(port);
+            std::memcpy(&sin6->sin6_addr, a.addr, 16);
+            slen = sizeof(struct sockaddr_in6);
+        } else {
+            continue;
+        }
+
+        int fd = ::socket(a.family, SOCK_STREAM, 0);
         if (fd < 0) {
             last_err = errno;
             continue;
@@ -229,7 +243,7 @@ int tcp_connect_timeout(const std::string& host, uint16_t port, int timeout_ms) 
         ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
         set_nonblocking(fd, true);
-        int c = ::connect(fd, p->ai_addr, p->ai_addrlen);
+        int c = ::connect(fd, reinterpret_cast<struct sockaddr*>(&ss), slen);
         if (c == 0) {
             connected_fd = fd;
             break;
@@ -247,8 +261,8 @@ int tcp_connect_timeout(const std::string& host, uint16_t port, int timeout_ms) 
             int pr = ::poll(&pfd, 1, rem);
             if (pr > 0) {
                 int so_err = 0;
-                socklen_t slen = sizeof(so_err);
-                ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen);
+                socklen_t errlen = sizeof(so_err);
+                ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &errlen);
                 if (so_err == 0) {
                     connected_fd = fd;
                     break;
@@ -264,7 +278,6 @@ int tcp_connect_timeout(const std::string& host, uint16_t port, int timeout_ms) 
         }
         ::close(fd);
     }
-    ::freeaddrinfo(res);
 
     if (connected_fd < 0) {
         if (last_err == ETIMEDOUT) {
@@ -315,6 +328,562 @@ std::string build_http_request(const std::string& method,
 }
 
 } // namespace
+
+// ============================================================
+// Pure-C++ RFC 1035 DNS Stub Resolver
+// ============================================================
+namespace dns {
+
+namespace {
+
+constexpr uint16_t kTypeA = 1;
+constexpr uint16_t kTypeCname = 5;
+constexpr uint16_t kTypeAaaa = 28;
+constexpr uint16_t kClassIn = 1;
+
+inline uint16_t rd_be16(const uint8_t* p) {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
+
+inline uint32_t rd_be32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) |
+           static_cast<uint32_t>(p[3]);
+}
+
+std::optional<ResolvedAddr> parse_ip_literal(std::string_view s) {
+    std::string str(s);
+    if (auto pct = str.find('%'); pct != std::string::npos) {
+        str.resize(pct);
+    }
+    ResolvedAddr a;
+    if (::inet_pton(AF_INET, str.c_str(), a.addr) == 1) {
+        a.family = AF_INET;
+        return a;
+    }
+    if (::inet_pton(AF_INET6, str.c_str(), a.addr) == 1) {
+        a.family = AF_INET6;
+        return a;
+    }
+    return std::nullopt;
+}
+
+bool decode_name(const uint8_t* pkt, size_t len, size_t& off, std::string* out) {
+    size_t cur = off;
+    size_t end_off = 0;
+    bool jumped = false;
+    int jumps = 0;
+    if (out) out->clear();
+
+    while (true) {
+        if (cur >= len) return false;
+        uint8_t lab = pkt[cur];
+        if (lab == 0) {
+            if (!jumped) end_off = cur + 1;
+            break;
+        }
+        if ((lab & 0xC0) == 0xC0) {
+            if (cur + 1 >= len) return false;
+            if (!jumped) {
+                end_off = cur + 2;
+                jumped = true;
+            }
+            size_t ptr = (static_cast<size_t>(lab & 0x3F) << 8) | pkt[cur + 1];
+            if (ptr >= len || ++jumps > 16) return false;
+            cur = ptr;
+            continue;
+        }
+        if ((lab & 0xC0) != 0) return false;
+        cur += 1;
+        if (cur + lab > len) return false;
+        if (out) {
+            if (!out->empty()) out->push_back('.');
+            out->append(reinterpret_cast<const char*>(pkt + cur), lab);
+            if (out->size() > 255) return false;
+        }
+        cur += lab;
+    }
+    off = end_off;
+    return true;
+}
+
+bool fill_sockaddr(const ResolvedAddr& a, uint16_t port, struct sockaddr_storage& ss, socklen_t& slen) {
+    std::memset(&ss, 0, sizeof(ss));
+    if (a.family == AF_INET) {
+        auto* sin = reinterpret_cast<struct sockaddr_in*>(&ss);
+        sin->sin_family = AF_INET;
+        sin->sin_port = htons(port);
+        std::memcpy(&sin->sin_addr, a.addr, 4);
+        slen = sizeof(struct sockaddr_in);
+        return true;
+    }
+    if (a.family == AF_INET6) {
+        auto* sin6 = reinterpret_cast<struct sockaddr_in6*>(&ss);
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_port = htons(port);
+        std::memcpy(&sin6->sin6_addr, a.addr, 16);
+        slen = sizeof(struct sockaddr_in6);
+        return true;
+    }
+    return false;
+}
+
+std::optional<DnsAnswer> query_udp(const ResolvedAddr& ns, const std::vector<uint8_t>& query,
+                                   uint16_t txid, int timeout_ms) {
+    struct sockaddr_storage ss{};
+    socklen_t slen = 0;
+    if (!fill_sockaddr(ns, 53, ss, slen)) return std::nullopt;
+
+    int fd = ::socket(ns.family, SOCK_DGRAM, 0);
+    if (fd < 0) return std::nullopt;
+    set_nonblocking(fd, true);
+    if (::connect(fd, reinterpret_cast<struct sockaddr*>(&ss), slen) != 0) {
+        ::close(fd);
+        return std::nullopt;
+    }
+    ssize_t sent = ::send(fd, query.data(), query.size(), 0);
+    if (sent != static_cast<ssize_t>(query.size())) {
+        ::close(fd);
+        return std::nullopt;
+    }
+
+    int64_t deadline = steady_now_ms() + timeout_ms;
+    while (true) {
+        int rem = remaining_ms(deadline);
+        if (rem <= 0) break;
+        struct pollfd pfd{fd, POLLIN, 0};
+        int pr = ::poll(&pfd, 1, rem);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr <= 0) break;
+        uint8_t buf[4096];
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        if (auto ans = parse_response(buf, static_cast<size_t>(n), txid)) {
+            ::close(fd);
+            return ans;
+        }
+    }
+    ::close(fd);
+    return std::nullopt;
+}
+
+std::optional<DnsAnswer> query_tcp(const ResolvedAddr& ns, const std::vector<uint8_t>& query,
+                                   uint16_t txid, int timeout_ms) {
+    struct sockaddr_storage ss{};
+    socklen_t slen = 0;
+    if (!fill_sockaddr(ns, 53, ss, slen)) return std::nullopt;
+
+    int fd = ::socket(ns.family, SOCK_STREAM, 0);
+    if (fd < 0) return std::nullopt;
+    set_nonblocking(fd, true);
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    int64_t deadline = steady_now_ms() + timeout_ms;
+    int c = ::connect(fd, reinterpret_cast<struct sockaddr*>(&ss), slen);
+    if (c != 0) {
+        if (errno != EINPROGRESS) {
+            ::close(fd);
+            return std::nullopt;
+        }
+        struct pollfd pfd{fd, POLLOUT, 0};
+        int rem = remaining_ms(deadline);
+        if (rem <= 0 || ::poll(&pfd, 1, rem) <= 0) {
+            ::close(fd);
+            return std::nullopt;
+        }
+        int so_err = 0;
+        socklen_t el = sizeof(so_err);
+        ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &el);
+        if (so_err != 0) {
+            ::close(fd);
+            return std::nullopt;
+        }
+    }
+
+    std::vector<uint8_t> framed;
+    framed.reserve(2 + query.size());
+    framed.push_back(static_cast<uint8_t>((query.size() >> 8) & 0xFF));
+    framed.push_back(static_cast<uint8_t>(query.size() & 0xFF));
+    framed.insert(framed.end(), query.begin(), query.end());
+
+    size_t sent = 0;
+    while (sent < framed.size()) {
+#ifdef MSG_NOSIGNAL
+        ssize_t n = ::send(fd, framed.data() + sent, framed.size() - sent, MSG_NOSIGNAL);
+#else
+        ssize_t n = ::send(fd, framed.data() + sent, framed.size() - sent, 0);
+#endif
+        if (n > 0) {
+            sent += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            int rem = remaining_ms(deadline);
+            struct pollfd pfd{fd, POLLOUT, 0};
+            if (rem <= 0 || ::poll(&pfd, 1, rem) <= 0) {
+                ::close(fd);
+                return std::nullopt;
+            }
+            continue;
+        }
+        ::close(fd);
+        return std::nullopt;
+    }
+
+    auto read_all = [&](uint8_t* dst, size_t need) -> bool {
+        size_t got = 0;
+        while (got < need) {
+            ssize_t n = ::recv(fd, dst + got, need - got, 0);
+            if (n > 0) {
+                got += static_cast<size_t>(n);
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                int rem = remaining_ms(deadline);
+                struct pollfd pfd{fd, POLLIN, 0};
+                if (rem <= 0 || ::poll(&pfd, 1, rem) <= 0) return false;
+                continue;
+            }
+            return false;
+        }
+        return true;
+    };
+
+    uint8_t len_hdr[2];
+    if (!read_all(len_hdr, 2)) {
+        ::close(fd);
+        return std::nullopt;
+    }
+    uint16_t resp_len = rd_be16(len_hdr);
+    if (resp_len < 12) {
+        ::close(fd);
+        return std::nullopt;
+    }
+    std::vector<uint8_t> resp(resp_len);
+    bool ok = read_all(resp.data(), resp_len);
+    ::close(fd);
+    if (!ok) return std::nullopt;
+    return parse_response(resp.data(), resp.size(), txid);
+}
+
+std::vector<ResolvedAddr> load_nameservers() {
+    std::vector<ResolvedAddr> servers;
+    if (auto bytes = read_file_bytes("/etc/resolv.conf")) {
+        std::string_view sv(reinterpret_cast<const char*>(bytes->data()), bytes->size());
+        servers = parse_resolv_conf(sv);
+    }
+    for (const char* fb : {"1.1.1.1", "8.8.8.8"}) {
+        if (auto a = parse_ip_literal(fb)) {
+            bool dup = false;
+            for (const auto& s : servers) {
+                if (s.family == a->family && std::memcmp(s.addr, a->addr, 4) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) servers.push_back(*a);
+        }
+    }
+    return servers;
+}
+
+std::optional<DnsAnswer> query_servers(const std::vector<ResolvedAddr>& servers,
+                                       std::string_view host,
+                                       uint16_t qtype,
+                                       int64_t deadline_ms) {
+    uint16_t txid = static_cast<uint16_t>(random_u64() & 0xFFFF);
+    auto q = build_query(txid, host, qtype);
+    if (q.empty()) return std::nullopt;
+
+    for (const auto& ns : servers) {
+        int rem = remaining_ms(deadline_ms);
+        if (rem <= 0) break;
+        int try_ms = std::min(rem, 1500);
+        auto ans = query_udp(ns, q, txid, try_ms);
+        if (ans && ans->truncated) {
+            int tcp_rem = remaining_ms(deadline_ms);
+            if (tcp_rem > 0) {
+                if (auto tcp_ans = query_tcp(ns, q, txid, std::min(tcp_rem, 2000))) {
+                    ans = std::move(tcp_ans);
+                }
+            }
+        }
+        if (ans.has_value() && (ans->rcode == 0 || ans->rcode == 3)) {
+            return ans;
+        }
+    }
+    return std::nullopt;
+}
+
+struct CacheEntry {
+    std::vector<ResolvedAddr> addrs;
+    std::chrono::steady_clock::time_point expires;
+};
+
+struct DnsCache {
+    std::mutex mu;
+    std::map<std::string, CacheEntry> entries;
+
+    static DnsCache& instance() {
+        static DnsCache c;
+        return c;
+    }
+};
+
+} // namespace
+
+std::vector<uint8_t> build_query(uint16_t txid, std::string_view host, uint16_t qtype) {
+    while (!host.empty() && host.back() == '.') host.remove_suffix(1);
+    if (host.empty() || host.size() > 253) return {};
+
+    std::vector<uint8_t> out;
+    out.reserve(12 + host.size() + 6);
+    out.push_back(static_cast<uint8_t>(txid >> 8));
+    out.push_back(static_cast<uint8_t>(txid & 0xFF));
+    out.push_back(0x01);
+    out.push_back(0x00);
+    out.push_back(0x00); out.push_back(0x01);
+    out.push_back(0x00); out.push_back(0x00);
+    out.push_back(0x00); out.push_back(0x00);
+    out.push_back(0x00); out.push_back(0x00);
+
+    size_t pos = 0;
+    while (pos < host.size()) {
+        auto dot = host.find('.', pos);
+        size_t end = (dot == std::string_view::npos) ? host.size() : dot;
+        size_t lab_len = end - pos;
+        if (lab_len == 0 || lab_len > 63) return {};
+        out.push_back(static_cast<uint8_t>(lab_len));
+        out.insert(out.end(), host.data() + pos, host.data() + end);
+        if (dot == std::string_view::npos) break;
+        pos = dot + 1;
+    }
+    out.push_back(0x00);
+    out.push_back(static_cast<uint8_t>(qtype >> 8));
+    out.push_back(static_cast<uint8_t>(qtype & 0xFF));
+    out.push_back(static_cast<uint8_t>(kClassIn >> 8));
+    out.push_back(static_cast<uint8_t>(kClassIn & 0xFF));
+    return out;
+}
+
+std::optional<DnsAnswer> parse_response(const uint8_t* pkt, size_t len, uint16_t expected_txid) {
+    if (len < 12) return std::nullopt;
+    if (rd_be16(pkt) != expected_txid) return std::nullopt;
+    uint16_t flags = rd_be16(pkt + 2);
+    if ((flags & 0x8000) == 0) return std::nullopt;
+
+    DnsAnswer ans;
+    ans.truncated = (flags & 0x0200) != 0;
+    ans.rcode = static_cast<uint8_t>(flags & 0x000F);
+    ans.min_ttl = 300;
+    if (ans.rcode != 0) return ans;
+
+    uint16_t qdcount = rd_be16(pkt + 4);
+    uint16_t ancount = rd_be16(pkt + 6);
+    size_t off = 12;
+
+    for (uint16_t i = 0; i < qdcount; ++i) {
+        if (!decode_name(pkt, len, off, nullptr)) return std::nullopt;
+        if (off + 4 > len) return std::nullopt;
+        off += 4;
+    }
+
+    bool have_ttl = false;
+    for (uint16_t i = 0; i < ancount; ++i) {
+        if (!decode_name(pkt, len, off, nullptr)) return std::nullopt;
+        if (off + 10 > len) return std::nullopt;
+        uint16_t rtype = rd_be16(pkt + off);
+        uint16_t rclass = rd_be16(pkt + off + 2);
+        uint32_t ttl = rd_be32(pkt + off + 4);
+        uint16_t rdlen = rd_be16(pkt + off + 8);
+        off += 10;
+        if (off + rdlen > len) return std::nullopt;
+
+        if (rclass == kClassIn && rtype == kTypeA && rdlen == 4) {
+            ResolvedAddr a;
+            a.family = AF_INET;
+            std::memcpy(a.addr, pkt + off, 4);
+            ans.addrs.push_back(a);
+            ans.min_ttl = have_ttl ? std::min(ans.min_ttl, ttl) : ttl;
+            have_ttl = true;
+        } else if (rclass == kClassIn && rtype == kTypeAaaa && rdlen == 16) {
+            ResolvedAddr a;
+            a.family = AF_INET6;
+            std::memcpy(a.addr, pkt + off, 16);
+            ans.addrs.push_back(a);
+            ans.min_ttl = have_ttl ? std::min(ans.min_ttl, ttl) : ttl;
+            have_ttl = true;
+        } else if (rclass == kClassIn && rtype == kTypeCname) {
+            size_t cname_off = off;
+            std::string target;
+            if (decode_name(pkt, len, cname_off, &target) && !target.empty()) {
+                ans.cname = std::move(target);
+            }
+        }
+        off += rdlen;
+    }
+    return ans;
+}
+
+std::vector<ResolvedAddr> parse_hosts(std::string_view content, std::string_view host) {
+    std::string target = to_lower_ascii(host);
+    std::vector<ResolvedAddr> out;
+    size_t pos = 0;
+    while (pos < content.size()) {
+        auto nl = content.find('\n', pos);
+        auto line = (nl == std::string_view::npos) ? content.substr(pos) : content.substr(pos, nl - pos);
+        pos = (nl == std::string_view::npos) ? content.size() : nl + 1;
+
+        if (auto hash = line.find('#'); hash != std::string_view::npos) {
+            line = line.substr(0, hash);
+        }
+        std::vector<std::string_view> toks;
+        size_t i = 0;
+        while (i < line.size()) {
+            while (i < line.size() && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r')) ++i;
+            size_t start = i;
+            while (i < line.size() && line[i] != ' ' && line[i] != '\t' && line[i] != '\r') ++i;
+            if (i > start) toks.push_back(line.substr(start, i - start));
+        }
+        if (toks.size() < 2) continue;
+        auto ip = parse_ip_literal(toks[0]);
+        if (!ip) continue;
+        for (size_t k = 1; k < toks.size(); ++k) {
+            if (to_lower_ascii(toks[k]) == target) {
+                out.push_back(*ip);
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<ResolvedAddr> parse_resolv_conf(std::string_view content) {
+    std::vector<ResolvedAddr> out;
+    size_t pos = 0;
+    while (pos < content.size()) {
+        auto nl = content.find('\n', pos);
+        auto line = (nl == std::string_view::npos) ? content.substr(pos) : content.substr(pos, nl - pos);
+        pos = (nl == std::string_view::npos) ? content.size() : nl + 1;
+
+        if (auto hash = line.find('#'); hash != std::string_view::npos) line = line.substr(0, hash);
+        if (auto semi = line.find(';'); semi != std::string_view::npos) line = line.substr(0, semi);
+
+        size_t i = 0;
+        auto next_tok = [&]() -> std::string_view {
+            while (i < line.size() && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r')) ++i;
+            size_t start = i;
+            while (i < line.size() && line[i] != ' ' && line[i] != '\t' && line[i] != '\r') ++i;
+            return line.substr(start, i - start);
+        };
+        auto kw = next_tok();
+        if (kw != "nameserver") continue;
+        auto val = next_tok();
+        if (auto ip = parse_ip_literal(val)) {
+            out.push_back(*ip);
+        }
+    }
+    return out;
+}
+
+std::vector<ResolvedAddr> resolve(const std::string& host, int timeout_ms) {
+    if (auto ip = parse_ip_literal(host)) {
+        return {*ip};
+    }
+
+    std::string key = to_lower_ascii(host);
+
+    if (auto bytes = read_file_bytes("/etc/hosts")) {
+        std::string_view sv(reinterpret_cast<const char*>(bytes->data()), bytes->size());
+        auto found = parse_hosts(sv, key);
+        if (!found.empty()) return found;
+    }
+    if (key == "localhost") {
+        ResolvedAddr v4;
+        v4.family = AF_INET;
+        v4.addr[0] = 127; v4.addr[1] = 0; v4.addr[2] = 0; v4.addr[3] = 1;
+        return {v4};
+    }
+
+    auto& cache = DnsCache::instance();
+    {
+        std::lock_guard<std::mutex> lk(cache.mu);
+        auto it = cache.entries.find(key);
+        if (it != cache.entries.end() && std::chrono::steady_clock::now() < it->second.expires) {
+            return it->second.addrs;
+        }
+    }
+
+    int64_t deadline = steady_now_ms() + timeout_ms;
+    auto servers = load_nameservers();
+
+    auto resolve_qtype = [&](uint16_t qtype, uint32_t& out_ttl) -> std::vector<ResolvedAddr> {
+        std::string cur = key;
+        for (int hop = 0; hop < 4; ++hop) {
+            auto ans = query_servers(servers, cur, qtype, deadline);
+            if (!ans) return {};
+            if (!ans->addrs.empty()) {
+                out_ttl = ans->min_ttl;
+                return ans->addrs;
+            }
+            if (!ans->cname.empty() && to_lower_ascii(ans->cname) != cur) {
+                cur = to_lower_ascii(ans->cname);
+                continue;
+            }
+            return {};
+        }
+        return {};
+    };
+
+    uint32_t ttl = 60;
+    auto addrs = resolve_qtype(kTypeA, ttl);
+    if (addrs.empty()) {
+        addrs = resolve_qtype(kTypeAaaa, ttl);
+    }
+
+    if (addrs.empty()) {
+        struct addrinfo hints{};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        struct addrinfo* res = nullptr;
+        if (::getaddrinfo(host.c_str(), nullptr, &hints, &res) == 0 && res) {
+            for (struct addrinfo* p = res; p != nullptr; p = p->ai_next) {
+                if (p->ai_family == AF_INET) {
+                    auto* sin = reinterpret_cast<struct sockaddr_in*>(p->ai_addr);
+                    ResolvedAddr a;
+                    a.family = AF_INET;
+                    std::memcpy(a.addr, &sin->sin_addr, 4);
+                    addrs.push_back(a);
+                } else if (p->ai_family == AF_INET6) {
+                    auto* sin6 = reinterpret_cast<struct sockaddr_in6*>(p->ai_addr);
+                    ResolvedAddr a;
+                    a.family = AF_INET6;
+                    std::memcpy(a.addr, &sin6->sin6_addr, 16);
+                    addrs.push_back(a);
+                }
+            }
+            ::freeaddrinfo(res);
+            ttl = 60;
+        }
+    }
+
+    if (!addrs.empty()) {
+        uint32_t clamped = std::clamp<uint32_t>(ttl, 30, 3600);
+        std::lock_guard<std::mutex> lk(cache.mu);
+        cache.entries[key] = CacheEntry{
+            addrs,
+            std::chrono::steady_clock::now() + std::chrono::seconds(clamped),
+        };
+    }
+    return addrs;
+}
+
+} // namespace dns
 
 ParsedUrl parse_url(std::string_view url) {
     ParsedUrl u;

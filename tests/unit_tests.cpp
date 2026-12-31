@@ -348,6 +348,47 @@ void test_realtime_helpers() {
     check_true(!realtime::check_upgrade(hooks, req, proto).has_value(), "rt_auth_query_ok");
 }
 
+void test_dns_resolver() {
+    using namespace vk::net::dns;
+
+    // 1. Build query packet
+    auto q = build_query(0x1234, "wetype.weixin.qq.com", 1);
+    check_true(q.size() == 12 + 22 + 4, "dns_query_len");
+    check_true(q[0] == 0x12 && q[1] == 0x34 && q[2] == 0x01 && q[5] == 0x01, "dns_query_hdr");
+
+    // 2. Parse synthetic compressed DNS response (CNAME + A record using 0xC0 pointers)
+    std::vector<uint8_t> pkt = {
+        0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+        // Question: a.example.com (offset 12)
+        1, 'a', 7, 'e','x','a','m','p','l','e', 3, 'c','o','m', 0,
+        0x00, 0x01, 0x00, 0x01,
+        // Answer 1: CNAME -> b.example.com (pointer to 12, then 1 'b' + pointer to 14)
+        0xC0, 0x0C, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x04,
+        1, 'b', 0xC0, 0x0E,
+        // Answer 2: A 93.184.216.34 (TTL=60)
+        0xC0, 0x2B, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04,
+        93, 184, 216, 34
+    };
+    auto ans = parse_response(pkt.data(), pkt.size(), 0x1234);
+    check_true(ans.has_value(), "dns_parse_ok");
+    check_eq(ans->cname, "b.example.com", "dns_parse_cname");
+    check_true(ans->addrs.size() == 1 && ans->addrs[0].addr[0] == 93 && ans->addrs[0].addr[3] == 34, "dns_parse_a");
+    check_true(ans->min_ttl == 60, "dns_parse_ttl");
+    check_true(!parse_response(pkt.data(), pkt.size(), 0x9999).has_value(), "dns_parse_wrong_txid");
+
+    // 3. /etc/resolv.conf parser
+    auto ns = parse_resolv_conf("# comment\nsearch local\nnameserver 1.1.1.1\nnameserver 2606:4700:4700::1111 # v6\n");
+    check_true(ns.size() == 2 && ns[0].addr[0] == 1 && ns[0].addr[3] == 1, "dns_resolv_conf");
+
+    // 4. /etc/hosts parser
+    auto hosts = parse_hosts("127.0.0.1 localhost myhost.local # comment\n10.0.0.5 API.TEST\n", "api.test");
+    check_true(hosts.size() == 1 && hosts[0].addr[0] == 10 && hosts[0].addr[3] == 5, "dns_hosts_match");
+
+    // 5. Numeric IP literal fast path
+    auto lit = resolve("1.1.1.1", 1000);
+    check_true(lit.size() == 1 && lit[0].addr[0] == 1 && lit[0].addr[3] == 1, "dns_ip_literal");
+}
+
 } // namespace
 
 int main() {
@@ -357,6 +398,7 @@ int main() {
     test_engines_transcript();
     test_audio_and_multipart();
     test_realtime_helpers();
+    test_dns_resolver();
 
     std::printf("Unit tests finished: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
