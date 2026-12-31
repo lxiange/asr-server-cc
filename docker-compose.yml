@@ -3,12 +3,19 @@ services:
     build: .
     container_name: voicekey-asr-server-cc
     restart: unless-stopped
+    dns:
+      - 1.1.1.1
     ports:
-      - "8000:8000"
+      - "0.0.0.0:8234:8000"
     volumes:
       - ./data:/data
-    env_file:
-      - .env
     environment:
+      - HOST=0.0.0.0
+      - PORT=8000
+      - DEFAULT_MODEL=wetype
+      - API_KEY=
       - DATA_DIR=/data
       - VOICEKEY_FAST=1
+      - VK_KEEPWARM=1
+      - VK_KEEPWARM_IDLE_SEC=600
+      - VK_QWEN_WARM_POOL=2

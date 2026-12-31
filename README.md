@@ -140,6 +140,8 @@ The remaining time is mostly server-side recognition after the last audio byte (
 
 ## Docker
 
+Builds a minimal `FROM scratch` image containing only the static `/vk-server` binary and CA certificates (exposed on `0.0.0.0:8234` via `docker-compose.yml`, with all config set inline):
+
 ```bash
 docker compose up --build -d
 ```

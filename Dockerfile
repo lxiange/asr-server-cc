@@ -17,20 +17,14 @@ COPY src ./src
 COPY tests ./tests
 COPY third_party ./third_party
 
-RUN make all test
+RUN make all test && mkdir -p /data
 
-FROM debian:bookworm-slim
+FROM scratch
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    ffmpeg \
-    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder /data /data
+COPY --from=builder /app/build/vk-server /vk-server
 
-WORKDIR /app
-COPY --from=builder /app/build/vk-server /usr/local/bin/vk-server
-COPY --from=builder /app/build/vk-test /usr/local/bin/vk-test
-
-RUN mkdir -p /data
 ENV HOST=0.0.0.0 \
     PORT=8000 \
     DEFAULT_MODEL=wetype \
@@ -40,4 +34,4 @@ ENV HOST=0.0.0.0 \
 EXPOSE 8000
 VOLUME ["/data"]
 
-CMD ["vk-server"]
+ENTRYPOINT ["/vk-server"]
