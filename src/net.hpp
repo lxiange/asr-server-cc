@@ -1,0 +1,182 @@
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace vk::net {
+
+struct ParsedUrl {
+    std::string scheme;
+    std::string host;
+    std::string target; // path + optional ?query
+    uint16_t port = 0;
+    bool tls = false;
+};
+
+ParsedUrl parse_url(std::string_view url);
+
+using Headers = std::vector<std::pair<std::string, std::string>>;
+
+class TlsStream {
+public:
+    TlsStream() = default;
+    ~TlsStream();
+
+    TlsStream(const TlsStream&) = delete;
+    TlsStream& operator=(const TlsStream&) = delete;
+    TlsStream(TlsStream&& other) noexcept;
+    TlsStream& operator=(TlsStream&& other) noexcept;
+
+    static TlsStream connect(const std::string& host, uint16_t port, bool use_tls, int timeout_ms = 10000);
+
+    bool valid() const { return fd_ >= 0; }
+    int fd() const { return fd_; }
+    bool has_buffered() const;
+    // True if an idle connection is still usable: peer has not closed it and no unexpected
+    // application data is pending (TLS 1.3 session tickets are consumed transparently).
+    bool alive();
+    const std::string& host() const { return host_; }
+
+    // Returns bytes read, 0 on clean EOF, -2 on timeout, throws on error.
+    ssize_t read_some(uint8_t* buf, size_t len, int timeout_ms);
+    void read_exact(uint8_t* buf, size_t len, int timeout_ms);
+    void write_all(const uint8_t* buf, size_t len, int timeout_ms = 15000);
+    void close();
+
+private:
+    int fd_ = -1;
+    void* ssl_ = nullptr; // MbedSslBox*
+    std::string host_;
+    bool wait_io(bool want_write, int timeout_ms);
+};
+
+// Pool of pre-connected (TCP + TLS handshake done, no request sent yet) or keep-alive streams.
+// Saves DNS + TCP + TLS round trips (typically 3-4 RTT) on the request path.
+namespace pool {
+// Returns a pooled live stream if available, otherwise connects a new one.
+// *reused is set to true when the stream came from the pool.
+TlsStream take(const std::string& host, uint16_t port, bool tls, int timeout_ms, bool* reused = nullptr);
+// Returns an idle keep-alive stream to the pool.
+void put(const std::string& host, uint16_t port, bool tls, TlsStream s);
+// Asynchronously ensures at least `want` idle streams to host are pooled.
+void prewarm(const std::string& host, uint16_t port = 443, bool tls = true, size_t want = 1);
+// Drops expired/dead idle streams (called periodically).
+void sweep();
+} // namespace pool
+
+struct HttpResponse {
+    int status = 0;
+    std::map<std::string, std::string> headers; // lowercased header names
+    std::vector<uint8_t> body;
+};
+
+HttpResponse http_post(std::string_view url,
+                       const Headers& headers,
+                       const uint8_t* body,
+                       size_t body_len,
+                       int timeout_ms = 10000);
+
+HttpResponse http_post(std::string_view url,
+                       const Headers& headers,
+                       const std::vector<uint8_t>& body,
+                       int timeout_ms = 10000);
+
+// Streaming HTTP/1.1 connection (for Baidu /up chunked upload & /down streaming download)
+class HttpStream {
+public:
+    HttpStream() = default;
+    ~HttpStream() = default;
+
+    HttpStream(HttpStream&&) noexcept = default;
+    HttpStream& operator=(HttpStream&&) noexcept = default;
+
+    // Open HTTP/1.1 POST with Transfer-Encoding: chunked request body
+    static HttpStream start_chunked_post(std::string_view url,
+                                         const Headers& headers,
+                                         int timeout_ms = 10000);
+    void write_chunk(const uint8_t* data, size_t len, int timeout_ms = 10000);
+    HttpResponse finish_chunked_post(int timeout_ms = 12000);
+
+    // Open HTTP/1.1 POST with fixed body and read response headers only; body is streamed via read_body_chunk
+    static HttpStream start_post_stream_response(std::string_view url,
+                                                 const Headers& headers,
+                                                 const uint8_t* body,
+                                                 size_t body_len,
+                                                 int timeout_ms = 10000);
+    int response_status() const { return resp_status_; }
+    // Reads next chunk of decoded HTTP response body. Returns empty vector on EOF.
+    std::optional<std::vector<uint8_t>> read_body_chunk(int timeout_ms = 10000);
+    void close();
+
+private:
+    friend HttpResponse http_post(std::string_view, const Headers&, const uint8_t*, size_t, int);
+    TlsStream stream_;
+    std::map<std::string, std::string> resp_headers_;
+    int64_t content_length_ = -1;
+    int64_t body_read_ = 0;
+    size_t cur_chunk_rem_ = 0;
+    std::vector<uint8_t> buf_;
+    int resp_status_ = 0;
+    bool chunked_resp_ = false;
+    bool chunk_eof_ = false;
+    bool got_response_bytes_ = false;
+
+    void read_response_head(int timeout_ms);
+    bool fill_buf(int timeout_ms);
+    std::string read_line_crlf(int timeout_ms);
+    // True when the full response was consumed and the server allows keep-alive.
+    bool reusable() const;
+};
+
+class WsClient {
+public:
+    WsClient() = default;
+    ~WsClient() = default;
+
+    WsClient(WsClient&&) noexcept = default;
+    WsClient& operator=(WsClient&&) noexcept = default;
+
+    static WsClient connect(std::string_view url,
+                            const Headers& headers = {},
+                            int timeout_ms = 10000);
+
+    bool valid() const { return stream_.valid(); }
+    int fd() const { return stream_.fd(); }
+    bool has_pending() const { return !rx_buf_.empty() || stream_.has_buffered(); }
+    // Non-blocking check whether a message may be available (buffered or socket readable).
+    bool readable(int timeout_ms = 0) const;
+    // Liveness check for an idle connection: answers pings, returns false if the peer closed
+    // it or sent unexpected data.
+    bool idle_check();
+
+    void send_binary(const uint8_t* data, size_t len, int timeout_ms = 15000);
+    void send_binary(const std::vector<uint8_t>& data, int timeout_ms = 15000);
+    void send_text(std::string_view text, int timeout_ms = 15000);
+    void send_ping(int timeout_ms = 10000);
+    void close();
+
+    // Receive next complete Text or Binary message. Throws on timeout/close/error.
+    std::vector<uint8_t> recv(int timeout_ms);
+    // Receive next complete Text or Binary message. Returns nullopt on timeout; throws on close/error.
+    std::optional<std::vector<uint8_t>> recv_opt(int timeout_ms);
+
+private:
+    TlsStream stream_;
+    std::vector<uint8_t> rx_buf_;
+    size_t rx_pos_ = 0;
+    bool closed_ = false;
+    bool got_upgrade_bytes_ = false;
+
+    void upgrade(const ParsedUrl& u, const Headers& headers, int64_t deadline_ms);
+    void send_frame(uint8_t opcode, const uint8_t* data, size_t len, int timeout_ms);
+    bool ensure_bytes(size_t need, int64_t deadline_ms);
+    void compact_rx();
+};
+
+} // namespace vk::net

@@ -1,0 +1,14 @@
+services:
+  voicekey-asr:
+    build: .
+    container_name: voicekey-asr-server-cc
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/data
+    env_file:
+      - .env
+    environment:
+      - DATA_DIR=/data
+      - VOICEKEY_FAST=1

@@ -1,0 +1,1277 @@
+#include "net.hpp"
+#include "crypto.hpp"
+#include "util.hpp"
+
+#include <mbedtls/ctr_drbg.h>
+#include <mbedtls/entropy.h>
+#include <mbedtls/error.h>
+#include <mbedtls/ssl.h>
+#include <mbedtls/x509_crt.h>
+#include <psa/crypto.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <fcntl.h>
+#include <memory>
+#include <mutex>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <stdexcept>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+
+namespace vk::net {
+
+namespace {
+
+struct TlsContext {
+    mbedtls_entropy_context entropy;
+    mbedtls_ctr_drbg_context ctr_drbg;
+    mbedtls_ssl_config conf;
+    mbedtls_x509_crt cacert;
+    bool ok = false;
+
+    static TlsContext& instance() {
+        static TlsContext ctx;
+        static std::once_flag once;
+        std::call_once(once, [&]() { ctx.init(); });
+        return ctx;
+    }
+
+    void init() {
+        auto t0 = std::chrono::steady_clock::now();
+        psa_crypto_init();
+        mbedtls_entropy_init(&entropy);
+        mbedtls_ctr_drbg_init(&ctr_drbg);
+        mbedtls_ssl_config_init(&conf);
+        mbedtls_x509_crt_init(&cacert);
+
+        static const char kPers[] = "voicekey-asr-cc";
+        if (mbedtls_ctr_drbg_seed(&ctr_drbg, mbedtls_entropy_func, &entropy,
+                                  reinterpret_cast<const unsigned char*>(kPers), sizeof(kPers) - 1) != 0) {
+            return;
+        }
+        if (mbedtls_ssl_config_defaults(&conf,
+                                        MBEDTLS_SSL_IS_CLIENT,
+                                        MBEDTLS_SSL_TRANSPORT_STREAM,
+                                        MBEDTLS_SSL_PRESET_DEFAULT) != 0) {
+            return;
+        }
+
+        // Load system CA bundle if available
+        std::vector<std::string> ca_paths;
+        if (const char* env = std::getenv("SSL_CERT_FILE"); env && env[0] != '\0') {
+            ca_paths.emplace_back(env);
+        }
+        ca_paths.emplace_back("/etc/ssl/certs/ca-certificates.crt");
+        ca_paths.emplace_back("/etc/ssl/cert.pem");
+        ca_paths.emplace_back("/opt/homebrew/etc/openssl@3/cert.pem");
+        ca_paths.emplace_back("/etc/pki/tls/certs/ca-bundle.crt");
+
+        bool loaded_ca = false;
+        for (const auto& p : ca_paths) {
+            if (::access(p.c_str(), R_OK) == 0) {
+                int r = mbedtls_x509_crt_parse_file(&cacert, p.c_str());
+                if (r >= 0) {
+                    loaded_ca = true;
+                    break;
+                }
+            }
+        }
+        if (loaded_ca) {
+            mbedtls_ssl_conf_ca_chain(&conf, &cacert, nullptr);
+            mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+        } else {
+            mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_NONE);
+        }
+        mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &ctr_drbg);
+        // Surface TLS 1.3 NewSessionTicket so we can cache sessions for 0-extra-RTT resumption
+        mbedtls_ssl_conf_tls13_enable_signal_new_session_tickets(
+            &conf, MBEDTLS_SSL_TLS1_3_SIGNAL_NEW_SESSION_TICKETS_ENABLED);
+        ok = true;
+        trace("tls: context init (CA loaded=%d) took %.1fms", loaded_ca ? 1 : 0,
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
+};
+
+struct MbedSslBox {
+    mbedtls_ssl_context ssl;
+    int fd = -1;
+
+    explicit MbedSslBox(int sock_fd) : fd(sock_fd) {
+        mbedtls_ssl_init(&ssl);
+    }
+    ~MbedSslBox() {
+        mbedtls_ssl_free(&ssl);
+    }
+};
+
+// Per-host TLS session cache: lets new connections resume (TLS 1.2 session ID/ticket saves
+// one full round trip; TLS 1.3 PSK resumption skips certificate transfer + verification).
+class SessionCache {
+public:
+    static SessionCache& instance() {
+        static SessionCache c;
+        return c;
+    }
+
+    void save(const std::string& host, const mbedtls_ssl_context* ssl) {
+        auto s = std::make_unique<mbedtls_ssl_session>();
+        mbedtls_ssl_session_init(s.get());
+        if (mbedtls_ssl_get_session(ssl, s.get()) != 0) {
+            mbedtls_ssl_session_free(s.get());
+            return;
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        auto& slot = map_[host];
+        if (slot) mbedtls_ssl_session_free(slot.get());
+        slot = std::move(s);
+    }
+
+    void load(const std::string& host, mbedtls_ssl_context* ssl) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = map_.find(host);
+        if (it != map_.end() && it->second) {
+            mbedtls_ssl_set_session(ssl, it->second.get());
+        }
+    }
+
+private:
+    std::mutex mu_;
+    std::map<std::string, std::unique_ptr<mbedtls_ssl_session>> map_;
+};
+
+int bio_send(void* ctx, const unsigned char* buf, size_t len) {
+    int fd = static_cast<MbedSslBox*>(ctx)->fd;
+#ifdef MSG_NOSIGNAL
+    ssize_t n = ::send(fd, buf, len, MSG_NOSIGNAL);
+#else
+    ssize_t n = ::send(fd, buf, len, 0);
+#endif
+    if (n >= 0) return static_cast<int>(n);
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        return MBEDTLS_ERR_SSL_WANT_WRITE;
+    }
+    return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+}
+
+int bio_recv(void* ctx, unsigned char* buf, size_t len) {
+    int fd = static_cast<MbedSslBox*>(ctx)->fd;
+    ssize_t n = ::recv(fd, buf, len, 0);
+    if (n > 0) return static_cast<int>(n);
+    if (n == 0) return 0;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        return MBEDTLS_ERR_SSL_WANT_READ;
+    }
+    return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+}
+
+std::string mbed_err_str(int code) {
+    char buf[128];
+    mbedtls_strerror(code, buf, sizeof(buf));
+    return std::string(buf) + " (" + std::to_string(code) + ")";
+}
+
+int64_t steady_now_ms() {
+    auto dur = std::chrono::steady_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(dur).count();
+}
+
+int remaining_ms(int64_t deadline_ms) {
+    int64_t rem = deadline_ms - steady_now_ms();
+    return rem > 0 ? static_cast<int>(rem) : 0;
+}
+
+void set_nonblocking(int fd, bool nb) {
+    int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return;
+    if (nb) flags |= O_NONBLOCK;
+    else flags &= ~O_NONBLOCK;
+    ::fcntl(fd, F_SETFL, flags);
+}
+
+int tcp_connect_timeout(const std::string& host, uint16_t port, int timeout_ms) {
+    struct addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = nullptr;
+    std::string port_str = std::to_string(port);
+    auto t_dns = std::chrono::steady_clock::now();
+    int rc = ::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res);
+    trace("net: dns %s took %.1fms", host.c_str(),
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dns).count());
+    if (rc != 0 || !res) {
+        throw std::runtime_error("DNS 解析失败: " + host + " (" + ::gai_strerror(rc) + ")");
+    }
+
+    int64_t deadline = steady_now_ms() + timeout_ms;
+    auto t_conn = std::chrono::steady_clock::now();
+    int last_err = 0;
+    int connected_fd = -1;
+
+    for (struct addrinfo* p = res; p != nullptr; p = p->ai_next) {
+        int fd = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (fd < 0) {
+            last_err = errno;
+            continue;
+        }
+        int one = 1;
+        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+        ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+        set_nonblocking(fd, true);
+        int c = ::connect(fd, p->ai_addr, p->ai_addrlen);
+        if (c == 0) {
+            connected_fd = fd;
+            break;
+        }
+        if (errno == EINPROGRESS) {
+            int rem = remaining_ms(deadline);
+            if (rem <= 0) {
+                ::close(fd);
+                last_err = ETIMEDOUT;
+                break;
+            }
+            struct pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            int pr = ::poll(&pfd, 1, rem);
+            if (pr > 0) {
+                int so_err = 0;
+                socklen_t slen = sizeof(so_err);
+                ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen);
+                if (so_err == 0) {
+                    connected_fd = fd;
+                    break;
+                }
+                last_err = so_err;
+            } else if (pr == 0) {
+                last_err = ETIMEDOUT;
+            } else {
+                last_err = errno;
+            }
+        } else {
+            last_err = errno;
+        }
+        ::close(fd);
+    }
+    ::freeaddrinfo(res);
+
+    if (connected_fd < 0) {
+        if (last_err == ETIMEDOUT) {
+            throw std::runtime_error("连接服务器超时");
+        }
+        throw std::runtime_error("连接服务器失败：" + std::string(std::strerror(last_err)));
+    }
+    trace("net: tcp connect %s:%u took %.1fms", host.c_str(), port,
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_conn).count());
+    return connected_fd;
+}
+
+std::string build_http_request(const std::string& method,
+                               const ParsedUrl& u,
+                               const Headers& extra,
+                               std::optional<size_t> content_length,
+                               bool chunked,
+                               bool keep_alive = false) {
+    std::string req;
+    req.reserve(512);
+    req += method + " " + u.target + " HTTP/1.1\r\n";
+    bool has_host = false;
+    bool has_conn = false;
+    for (const auto& [k, v] : extra) {
+        auto lk = to_lower_ascii(k);
+        if (lk == "host") has_host = true;
+        if (lk == "connection") has_conn = true;
+    }
+    if (!has_host) {
+        bool default_port = (u.tls && u.port == 443) || (!u.tls && u.port == 80);
+        req += "Host: " + u.host;
+        if (!default_port) req += ":" + std::to_string(u.port);
+        req += "\r\n";
+    }
+    for (const auto& [k, v] : extra) {
+        req += k + ": " + v + "\r\n";
+    }
+    if (chunked) {
+        req += "Transfer-Encoding: chunked\r\n";
+    } else if (content_length.has_value()) {
+        req += "Content-Length: " + std::to_string(*content_length) + "\r\n";
+    }
+    if (!has_conn) {
+        req += keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
+    }
+    req += "\r\n";
+    return req;
+}
+
+} // namespace
+
+ParsedUrl parse_url(std::string_view url) {
+    ParsedUrl u;
+    auto pos = url.find("://");
+    if (pos == std::string_view::npos) {
+        throw std::runtime_error("无效 URL: " + std::string(url));
+    }
+    u.scheme = to_lower_ascii(url.substr(0, pos));
+    if (u.scheme == "https" || u.scheme == "wss") {
+        u.tls = true;
+        u.port = 443;
+    } else if (u.scheme == "http" || u.scheme == "ws") {
+        u.tls = false;
+        u.port = 80;
+    } else {
+        throw std::runtime_error("不支持的协议: " + u.scheme);
+    }
+
+    auto rest = url.substr(pos + 3);
+    auto slash = rest.find('/');
+    auto qmark = rest.find('?');
+    size_t auth_end = std::min(slash, qmark);
+    std::string_view authority = (auth_end == std::string_view::npos) ? rest : rest.substr(0, auth_end);
+    if (auth_end == std::string_view::npos) {
+        u.target = "/";
+    } else if (rest[auth_end] == '?') {
+        u.target = "/" + std::string(rest.substr(auth_end));
+    } else {
+        u.target = std::string(rest.substr(auth_end));
+    }
+
+    if (!authority.empty() && authority.front() == '[') {
+        auto rb = authority.find(']');
+        if (rb == std::string_view::npos) throw std::runtime_error("无效 IPv6 主机");
+        u.host = std::string(authority.substr(1, rb - 1));
+        if (rb + 1 < authority.size() && authority[rb + 1] == ':') {
+            u.port = static_cast<uint16_t>(std::stoi(std::string(authority.substr(rb + 2))));
+        }
+    } else {
+        auto colon = authority.rfind(':');
+        if (colon != std::string_view::npos) {
+            u.host = std::string(authority.substr(0, colon));
+            u.port = static_cast<uint16_t>(std::stoi(std::string(authority.substr(colon + 1))));
+        } else {
+            u.host = std::string(authority);
+        }
+    }
+    if (u.host.empty()) {
+        throw std::runtime_error("URL 缺少主机名");
+    }
+    return u;
+}
+
+// ============================================================
+// TlsStream (static mbedTLS 3.6)
+// ============================================================
+TlsStream::~TlsStream() {
+    close();
+}
+
+TlsStream::TlsStream(TlsStream&& other) noexcept
+    : fd_(other.fd_), ssl_(other.ssl_), host_(std::move(other.host_)) {
+    other.fd_ = -1;
+    other.ssl_ = nullptr;
+}
+
+TlsStream& TlsStream::operator=(TlsStream&& other) noexcept {
+    if (this != &other) {
+        close();
+        fd_ = other.fd_;
+        ssl_ = other.ssl_;
+        host_ = std::move(other.host_);
+        other.fd_ = -1;
+        other.ssl_ = nullptr;
+    }
+    return *this;
+}
+
+void TlsStream::close() {
+    if (ssl_) {
+        auto* box = static_cast<MbedSslBox*>(ssl_);
+        mbedtls_ssl_close_notify(&box->ssl);
+        delete box;
+        ssl_ = nullptr;
+    }
+    if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
+    }
+}
+
+bool TlsStream::has_buffered() const {
+    if (!ssl_) return false;
+    auto* box = static_cast<MbedSslBox*>(ssl_);
+    return mbedtls_ssl_get_bytes_avail(&box->ssl) > 0;
+}
+
+bool TlsStream::alive() {
+    if (fd_ < 0) return false;
+    if (!ssl_) {
+        uint8_t b;
+        ssize_t n = ::recv(fd_, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0) return false;                                   // orderly close
+        if (n > 0) return false;                                    // unexpected data
+        return errno == EAGAIN || errno == EWOULDBLOCK;             // nothing pending: alive
+    }
+    if (has_buffered()) return false;
+    auto* box = static_cast<MbedSslBox*>(ssl_);
+    for (int i = 0; i < 8; ++i) {
+        uint8_t b;
+        int n = mbedtls_ssl_read(&box->ssl, &b, 1);  // socket is non-blocking
+        if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE) return true;
+        if (n == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+            SessionCache::instance().save(host_, &box->ssl);
+            continue;
+        }
+        return false;  // close_notify, EOF, error, or unexpected application data
+    }
+    return false;
+}
+
+bool TlsStream::wait_io(bool want_write, int timeout_ms) {
+    if (fd_ < 0) return false;
+    struct pollfd pfd{};
+    pfd.fd = fd_;
+    pfd.events = want_write ? POLLOUT : POLLIN;
+    while (true) {
+        int r = ::poll(&pfd, 1, timeout_ms);
+        if (r > 0) return true;
+        if (r == 0) return false;
+        if (errno == EINTR) continue;
+        return false;
+    }
+}
+
+TlsStream TlsStream::connect(const std::string& host, uint16_t port, bool use_tls, int timeout_ms) {
+    int64_t deadline = steady_now_ms() + timeout_ms;
+    int fd = tcp_connect_timeout(host, port, timeout_ms);
+    TlsStream s;
+    s.fd_ = fd;
+    s.host_ = host;
+    if (!use_tls) {
+        return s;
+    }
+
+    auto& ctx = TlsContext::instance();
+    if (!ctx.ok) {
+        s.close();
+        throw std::runtime_error("mbedTLS 初始化失败");
+    }
+
+    auto* box = new MbedSslBox(fd);
+    s.ssl_ = box;
+
+    int rc = mbedtls_ssl_setup(&box->ssl, &ctx.conf);
+    if (rc != 0) {
+        s.close();
+        throw std::runtime_error("TLS setup 失败: " + mbed_err_str(rc));
+    }
+    rc = mbedtls_ssl_set_hostname(&box->ssl, host.c_str());
+    if (rc != 0) {
+        s.close();
+        throw std::runtime_error("TLS SNI 设置失败: " + mbed_err_str(rc));
+    }
+    mbedtls_ssl_set_bio(&box->ssl, box, bio_send, bio_recv, nullptr);
+    SessionCache::instance().load(host, &box->ssl);
+
+    auto t_hs = std::chrono::steady_clock::now();
+    while (true) {
+        int r = mbedtls_ssl_handshake(&box->ssl);
+        if (r == 0) break;
+        if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            int rem = remaining_ms(deadline);
+            if (rem <= 0 || !s.wait_io(r == MBEDTLS_ERR_SSL_WANT_WRITE, rem)) {
+                s.close();
+                throw std::runtime_error("TLS 握手超时");
+            }
+            continue;
+        }
+        s.close();
+        throw std::runtime_error("TLS 握手失败: " + mbed_err_str(r));
+    }
+    SessionCache::instance().save(host, &box->ssl);  // TLS 1.2 sessions are available right away
+    trace("tls: handshake %s took %.1fms", host.c_str(),
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_hs).count());
+    return s;
+}
+
+ssize_t TlsStream::read_some(uint8_t* buf, size_t len, int timeout_ms) {
+    if (fd_ < 0) throw std::runtime_error("连接已关闭");
+    int64_t deadline = steady_now_ms() + timeout_ms;
+
+    if (!ssl_) {
+        while (true) {
+            ssize_t n = ::recv(fd_, buf, len, 0);
+            if (n >= 0) return n;
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                int rem = remaining_ms(deadline);
+                if (rem <= 0) return -2;
+                if (!wait_io(false, rem)) return -2;
+                continue;
+            }
+            throw std::runtime_error("读取 socket 失败: " + std::string(std::strerror(errno)));
+        }
+    }
+
+    auto* box = static_cast<MbedSslBox*>(ssl_);
+    while (true) {
+        int n = mbedtls_ssl_read(&box->ssl, buf, std::min<size_t>(len, 1 << 20));
+        if (n > 0) return n;
+        if (n == 0 || n == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
+        if (n == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+            SessionCache::instance().save(host_, &box->ssl);
+            continue;
+        }
+        if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            int rem = remaining_ms(deadline);
+            if (rem <= 0) return -2;
+            if (!wait_io(n == MBEDTLS_ERR_SSL_WANT_WRITE, rem)) return -2;
+            continue;
+        }
+        throw std::runtime_error("TLS 读取失败: " + mbed_err_str(n));
+    }
+}
+
+void TlsStream::read_exact(uint8_t* buf, size_t len, int timeout_ms) {
+    int64_t deadline = steady_now_ms() + timeout_ms;
+    size_t got = 0;
+    while (got < len) {
+        int rem = remaining_ms(deadline);
+        ssize_t n = read_some(buf + got, len - got, rem);
+        if (n == -2) throw std::runtime_error("读取超时");
+        if (n == 0) throw std::runtime_error("连接已断开");
+        got += static_cast<size_t>(n);
+    }
+}
+
+void TlsStream::write_all(const uint8_t* buf, size_t len, int timeout_ms) {
+    if (fd_ < 0) throw std::runtime_error("连接已关闭");
+    int64_t deadline = steady_now_ms() + timeout_ms;
+    size_t sent = 0;
+
+    if (!ssl_) {
+        while (sent < len) {
+#ifdef MSG_NOSIGNAL
+            ssize_t n = ::send(fd_, buf + sent, len - sent, MSG_NOSIGNAL);
+#else
+            ssize_t n = ::send(fd_, buf + sent, len - sent, 0);
+#endif
+            if (n > 0) {
+                sent += static_cast<size_t>(n);
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                int rem = remaining_ms(deadline);
+                if (rem <= 0 || !wait_io(true, rem)) {
+                    throw std::runtime_error("写入超时");
+                }
+                continue;
+            }
+            throw std::runtime_error("写入 socket 失败: " + std::string(std::strerror(errno)));
+        }
+        return;
+    }
+
+    auto* box = static_cast<MbedSslBox*>(ssl_);
+    while (sent < len) {
+        size_t chunk = std::min<size_t>(len - sent, 16384);
+        int n = mbedtls_ssl_write(&box->ssl, buf + sent, chunk);
+        if (n > 0) {
+            sent += static_cast<size_t>(n);
+            continue;
+        }
+        if (n == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+            // A TLS 1.3 ticket that arrived while the connection was idle (e.g. pooled) was
+            // processed; nothing was written yet, so just cache the session and retry.
+            SessionCache::instance().save(host_, &box->ssl);
+            continue;
+        }
+        if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            int rem = remaining_ms(deadline);
+            if (rem <= 0 || !wait_io(n == MBEDTLS_ERR_SSL_WANT_WRITE, rem)) {
+                throw std::runtime_error("TLS 写入超时");
+            }
+            continue;
+        }
+        throw std::runtime_error("TLS 写入失败: " + mbed_err_str(n));
+    }
+}
+
+// ============================================================
+// Connection pool (pre-connected / keep-alive streams)
+// ============================================================
+namespace pool {
+
+namespace {
+
+struct Idle {
+    TlsStream stream;
+    std::chrono::steady_clock::time_point since;
+};
+
+struct PoolState {
+    std::mutex mu;
+    std::map<std::string, std::deque<Idle>> idle;
+    std::map<std::string, size_t> connecting;
+};
+
+PoolState& state() {
+    static PoolState s;
+    return s;
+}
+
+std::string pool_key(const std::string& host, uint16_t port, bool tls) {
+    return host + ":" + std::to_string(port) + (tls ? ":tls" : ":tcp");
+}
+
+// Measured server-side idle timeouts for a connected-but-silent socket: wetype 20s, qianwen 30s,
+// sogou/xfyun/baidu 60s, doubao >= 90s. Stay well below them so we never race a server close.
+int64_t max_idle_ms(const std::string& host) {
+    if (host == "wetype.weixin.qq.com") return 12000;
+    if (host == "voice-input.qianwen.com") return 20000;
+    return 45000;
+}
+
+constexpr size_t kMaxIdlePerKey = 4;
+
+} // namespace
+
+TlsStream take(const std::string& host, uint16_t port, bool tls, int timeout_ms, bool* reused) {
+    if (reused) *reused = false;
+    auto& st = state();
+    auto key = pool_key(host, port, tls);
+    auto limit = std::chrono::milliseconds(max_idle_ms(host));
+    while (true) {
+        Idle cand;
+        {
+            std::lock_guard<std::mutex> lk(st.mu);
+            auto it = st.idle.find(key);
+            if (it == st.idle.end() || it->second.empty()) break;
+            cand = std::move(it->second.back());  // most recently used first
+            it->second.pop_back();
+        }
+        auto age = std::chrono::steady_clock::now() - cand.since;
+        if (age < limit && cand.stream.alive()) {
+            if (reused) *reused = true;
+            trace("pool: reuse %s (idle %.0fms)", key.c_str(),
+                  std::chrono::duration<double, std::milli>(age).count());
+            return std::move(cand.stream);
+        }
+        // expired or dead: drop and try the next one
+    }
+    return TlsStream::connect(host, port, tls, timeout_ms);
+}
+
+void put(const std::string& host, uint16_t port, bool tls, TlsStream s) {
+    if (!s.valid()) return;
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    auto& q = st.idle[pool_key(host, port, tls)];
+    q.push_back(Idle{std::move(s), std::chrono::steady_clock::now()});
+    while (q.size() > kMaxIdlePerKey) q.pop_front();
+}
+
+void prewarm(const std::string& host, uint16_t port, bool tls, size_t want) {
+    auto& st = state();
+    auto key = pool_key(host, port, tls);
+    auto limit = std::chrono::milliseconds(max_idle_ms(host));
+    size_t need = 0;
+    {
+        std::lock_guard<std::mutex> lk(st.mu);
+        auto& q = st.idle[key];
+        auto now = std::chrono::steady_clock::now();
+        // Expire old entries so they get replaced before the server drops them
+        while (!q.empty() && now - q.front().since >= limit) q.pop_front();
+        size_t have = q.size() + st.connecting[key];
+        if (have >= want) return;
+        need = want - have;
+        st.connecting[key] += need;
+    }
+    for (size_t i = 0; i < need; ++i) {
+        std::thread([host, port, tls, key]() {
+            try {
+                auto s = TlsStream::connect(host, port, tls, 10000);
+                put(host, port, tls, std::move(s));
+                trace("pool: prewarmed %s", key.c_str());
+            } catch (const std::exception& e) {
+                trace("pool: prewarm %s failed: %s", key.c_str(), e.what());
+            }
+            auto& st2 = state();
+            std::lock_guard<std::mutex> lk(st2.mu);
+            if (st2.connecting[key] > 0) st2.connecting[key]--;
+        }).detach();
+    }
+}
+
+void sweep() {
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    auto now = std::chrono::steady_clock::now();
+    for (auto& [key, q] : st.idle) {
+        auto host = key.substr(0, key.find(':'));
+        auto limit = std::chrono::milliseconds(max_idle_ms(host));
+        while (!q.empty() && now - q.front().since >= limit) q.pop_front();
+    }
+}
+
+} // namespace pool
+
+// ============================================================
+// HttpStream & http_post
+// ============================================================
+bool HttpStream::fill_buf(int timeout_ms) {
+    uint8_t tmp[8192];
+    ssize_t n = stream_.read_some(tmp, sizeof(tmp), timeout_ms);
+    if (n == -2) throw std::runtime_error("HTTP 响应超时");
+    if (n <= 0) return false;
+    got_response_bytes_ = true;
+    buf_.insert(buf_.end(), tmp, tmp + n);
+    return true;
+}
+
+std::string HttpStream::read_line_crlf(int timeout_ms) {
+    int64_t deadline = steady_now_ms() + timeout_ms;
+    while (true) {
+        for (size_t i = 0; i + 1 < buf_.size(); ++i) {
+            if (buf_[i] == '\r' && buf_[i + 1] == '\n') {
+                std::string line(reinterpret_cast<const char*>(buf_.data()), i);
+                buf_.erase(buf_.begin(), buf_.begin() + static_cast<ptrdiff_t>(i + 2));
+                return line;
+            }
+        }
+        if (!fill_buf(remaining_ms(deadline))) {
+            throw std::runtime_error("HTTP 响应意外断开");
+        }
+    }
+}
+
+void HttpStream::read_response_head(int timeout_ms) {
+    int64_t deadline = steady_now_ms() + timeout_ms;
+    std::string status_line = read_line_crlf(remaining_ms(deadline));
+    auto sp1 = status_line.find(' ');
+    if (sp1 == std::string::npos) {
+        throw std::runtime_error("无效 HTTP 状态行: " + status_line);
+    }
+    resp_status_ = std::atoi(status_line.c_str() + sp1 + 1);
+    resp_headers_.clear();
+    while (true) {
+        std::string line = read_line_crlf(remaining_ms(deadline));
+        if (line.empty()) break;
+        auto colon = line.find(':');
+        if (colon != std::string::npos) {
+            auto k = to_lower_ascii(trim_ascii(std::string_view(line).substr(0, colon)));
+            auto v = trim_ascii(std::string_view(line).substr(colon + 1));
+            resp_headers_[k] = v;
+        }
+    }
+    auto te = resp_headers_.find("transfer-encoding");
+    if (te != resp_headers_.end() && to_lower_ascii(te->second).contains("chunked")) {
+        chunked_resp_ = true;
+    }
+    auto cl = resp_headers_.find("content-length");
+    if (cl != resp_headers_.end()) {
+        content_length_ = std::strtoll(cl->second.c_str(), nullptr, 10);
+    }
+}
+
+HttpStream HttpStream::start_chunked_post(std::string_view url, const Headers& headers, int timeout_ms) {
+    auto u = parse_url(url);
+    HttpStream hs;
+    hs.stream_ = pool::take(u.host, u.port, u.tls, timeout_ms);
+    std::string req = build_http_request("POST", u, headers, std::nullopt, true);
+    hs.stream_.write_all(reinterpret_cast<const uint8_t*>(req.data()), req.size(), timeout_ms);
+    return hs;
+}
+
+void HttpStream::write_chunk(const uint8_t* data, size_t len, int timeout_ms) {
+    if (len == 0) return;
+    char hdr[32];
+    int n = std::snprintf(hdr, sizeof(hdr), "%zx\r\n", len);
+    std::vector<uint8_t> pkt;
+    pkt.reserve(static_cast<size_t>(n) + len + 2);
+    pkt.insert(pkt.end(), hdr, hdr + n);
+    pkt.insert(pkt.end(), data, data + len);
+    pkt.push_back('\r');
+    pkt.push_back('\n');
+    stream_.write_all(pkt.data(), pkt.size(), timeout_ms);
+}
+
+HttpResponse HttpStream::finish_chunked_post(int timeout_ms) {
+    static const uint8_t kEnd[] = {'0', '\r', '\n', '\r', '\n'};
+    stream_.write_all(kEnd, sizeof(kEnd), timeout_ms);
+    int64_t deadline = steady_now_ms() + timeout_ms;
+    read_response_head(remaining_ms(deadline));
+    HttpResponse resp;
+    resp.status = resp_status_;
+    resp.headers = resp_headers_;
+    while (true) {
+        auto chunk = read_body_chunk(remaining_ms(deadline));
+        if (!chunk.has_value() || chunk->empty()) break;
+        resp.body.insert(resp.body.end(), chunk->begin(), chunk->end());
+    }
+    return resp;
+}
+
+HttpStream HttpStream::start_post_stream_response(std::string_view url,
+                                                  const Headers& headers,
+                                                  const uint8_t* body,
+                                                  size_t body_len,
+                                                  int timeout_ms) {
+    auto u = parse_url(url);
+    int64_t deadline = steady_now_ms() + timeout_ms;
+    HttpStream hs;
+    hs.stream_ = pool::take(u.host, u.port, u.tls, remaining_ms(deadline));
+    std::string req = build_http_request("POST", u, headers, body_len, false);
+    hs.stream_.write_all(reinterpret_cast<const uint8_t*>(req.data()), req.size(), remaining_ms(deadline));
+    if (body_len > 0) {
+        hs.stream_.write_all(body, body_len, remaining_ms(deadline));
+    }
+    hs.read_response_head(remaining_ms(deadline));
+    return hs;
+}
+
+std::optional<std::vector<uint8_t>> HttpStream::read_body_chunk(int timeout_ms) {
+    int64_t deadline = steady_now_ms() + timeout_ms;
+    if (chunked_resp_) {
+        if (chunk_eof_) return std::nullopt;
+        if (cur_chunk_rem_ == 0) {
+            std::string size_line = read_line_crlf(remaining_ms(deadline));
+            auto semi = size_line.find(';');
+            if (semi != std::string::npos) size_line.resize(semi);
+            size_t sz = static_cast<size_t>(std::strtoull(size_line.c_str(), nullptr, 16));
+            if (sz == 0) {
+                chunk_eof_ = true;
+                // consume optional trailers up to the terminating empty line (needed for keep-alive)
+                while (true) {
+                    std::string trailer = read_line_crlf(remaining_ms(deadline));
+                    if (trailer.empty()) break;
+                }
+                return std::nullopt;
+            }
+            cur_chunk_rem_ = sz;
+        }
+        while (buf_.empty()) {
+            if (!fill_buf(remaining_ms(deadline))) {
+                chunk_eof_ = true;
+                return std::nullopt;
+            }
+        }
+        size_t take = std::min(cur_chunk_rem_, buf_.size());
+        std::vector<uint8_t> out(buf_.begin(), buf_.begin() + static_cast<ptrdiff_t>(take));
+        buf_.erase(buf_.begin(), buf_.begin() + static_cast<ptrdiff_t>(take));
+        cur_chunk_rem_ -= take;
+        if (cur_chunk_rem_ == 0) {
+            while (buf_.size() < 2) {
+                if (!fill_buf(remaining_ms(deadline))) break;
+            }
+            if (buf_.size() >= 2 && buf_[0] == '\r' && buf_[1] == '\n') {
+                buf_.erase(buf_.begin(), buf_.begin() + 2);
+            }
+        }
+        return out;
+    }
+
+    if (content_length_ >= 0 && body_read_ >= content_length_) {
+        return std::nullopt;
+    }
+    if (buf_.empty()) {
+        if (!fill_buf(remaining_ms(deadline))) {
+            return std::nullopt;
+        }
+    }
+    size_t take = buf_.size();
+    if (content_length_ >= 0) {
+        size_t rem = static_cast<size_t>(content_length_ - body_read_);
+        take = std::min(take, rem);
+    }
+    std::vector<uint8_t> out(buf_.begin(), buf_.begin() + static_cast<ptrdiff_t>(take));
+    buf_.erase(buf_.begin(), buf_.begin() + static_cast<ptrdiff_t>(take));
+    body_read_ += static_cast<int64_t>(take);
+    return out;
+}
+
+void HttpStream::close() {
+    stream_.close();
+}
+
+bool HttpStream::reusable() const {
+    if (!stream_.valid() || !buf_.empty()) return false;
+    auto conn = resp_headers_.find("connection");
+    if (conn != resp_headers_.end() && to_lower_ascii(conn->second).contains("close")) return false;
+    if (chunked_resp_) return chunk_eof_;
+    return content_length_ >= 0 && body_read_ >= content_length_;
+}
+
+HttpResponse http_post(std::string_view url,
+                       const Headers& headers,
+                       const uint8_t* body,
+                       size_t body_len,
+                       int timeout_ms) {
+    auto u = parse_url(url);
+    int64_t deadline = steady_now_ms() + timeout_ms;
+    std::string req = build_http_request("POST", u, headers, body_len, false, /*keep_alive=*/true);
+
+    for (int attempt = 0;; ++attempt) {
+        HttpStream hs;
+        bool reused = false;
+        hs.stream_ = pool::take(u.host, u.port, u.tls, remaining_ms(deadline), &reused);
+        HttpResponse resp;
+        try {
+            hs.stream_.write_all(reinterpret_cast<const uint8_t*>(req.data()), req.size(), remaining_ms(deadline));
+            if (body_len > 0) hs.stream_.write_all(body, body_len, remaining_ms(deadline));
+            hs.read_response_head(remaining_ms(deadline));
+            resp.status = hs.resp_status_;
+            resp.headers = hs.resp_headers_;
+            while (true) {
+                auto chunk = hs.read_body_chunk(remaining_ms(deadline));
+                if (!chunk.has_value() || chunk->empty()) break;
+                resp.body.insert(resp.body.end(), chunk->begin(), chunk->end());
+            }
+        } catch (const std::exception& e) {
+            // A pooled keep-alive connection may have been closed by the server just before we
+            // used it. If nothing came back yet, the request was not processed: retry once fresh.
+            if (reused && attempt == 0 && !hs.got_response_bytes_) {
+                trace("http: stale pooled connection to %s (%s), retrying", u.host.c_str(), e.what());
+                continue;
+            }
+            throw;
+        }
+        if (hs.reusable()) {
+            pool::put(u.host, u.port, u.tls, std::move(hs.stream_));
+        }
+        trace("http: POST %s%.40s status=%d reused=%d total %lldms", u.host.c_str(), u.target.c_str(),
+              resp.status, reused ? 1 : 0, static_cast<long long>(timeout_ms - remaining_ms(deadline)));
+        return resp;
+    }
+}
+
+HttpResponse http_post(std::string_view url,
+                       const Headers& headers,
+                       const std::vector<uint8_t>& body,
+                       int timeout_ms) {
+    return http_post(url, headers, body.data(), body.size(), timeout_ms);
+}
+
+// ============================================================
+// WsClient (RFC 6455)
+// ============================================================
+WsClient WsClient::connect(std::string_view url, const Headers& headers, int timeout_ms) {
+    auto u = parse_url(url);
+    int64_t deadline = steady_now_ms() + timeout_ms;
+    for (int attempt = 0;; ++attempt) {
+        bool reused = false;
+        WsClient ws;
+        ws.stream_ = pool::take(u.host, u.port, u.tls, remaining_ms(deadline), &reused);
+        try {
+            ws.upgrade(u, headers, deadline);
+            return ws;
+        } catch (const std::exception& e) {
+            if (reused && attempt == 0 && !ws.got_upgrade_bytes_) {
+                trace("ws: stale pooled connection to %s (%s), retrying", u.host.c_str(), e.what());
+                continue;
+            }
+            throw;
+        }
+    }
+}
+
+void WsClient::upgrade(const ParsedUrl& u, const Headers& headers, int64_t deadline) {
+    WsClient& ws = *this;
+    int timeout_ms = remaining_ms(deadline);
+    auto t_start = steady_now_ms();
+
+    uint8_t nonce[16];
+    random_bytes(nonce, 16);
+    std::string ws_key = base64_encode(nonce, 16);
+
+    bool default_port = (u.tls && u.port == 443) || (!u.tls && u.port == 80);
+    std::string host_hdr = u.host + (default_port ? "" : (":" + std::to_string(u.port)));
+
+    std::string req;
+    req.reserve(512);
+    req += "GET " + u.target + " HTTP/1.1\r\n";
+    req += "Host: " + host_hdr + "\r\n";
+    req += "Upgrade: websocket\r\n";
+    req += "Connection: Upgrade\r\n";
+    req += "Sec-WebSocket-Key: " + ws_key + "\r\n";
+    req += "Sec-WebSocket-Version: 13\r\n";
+    for (const auto& [k, v] : headers) {
+        req += k + ": " + v + "\r\n";
+    }
+    req += "\r\n";
+    ws.stream_.write_all(reinterpret_cast<const uint8_t*>(req.data()), req.size(), remaining_ms(deadline));
+
+    std::vector<uint8_t> raw;
+    size_t hdr_end = std::string::npos;
+    while (hdr_end == std::string::npos) {
+        uint8_t tmp[4096];
+        int rem = remaining_ms(deadline);
+        if (rem <= 0) throw std::runtime_error("连接服务器超时");
+        ssize_t n = ws.stream_.read_some(tmp, sizeof(tmp), rem);
+        if (n == -2) throw std::runtime_error("连接服务器超时");
+        if (n <= 0) throw std::runtime_error("WebSocket 握手断开");
+        ws.got_upgrade_bytes_ = true;
+        raw.insert(raw.end(), tmp, tmp + n);
+        for (size_t i = 0; i + 3 < raw.size(); ++i) {
+            if (raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n') {
+                hdr_end = i + 4;
+                break;
+            }
+        }
+        if (raw.size() > 65536) throw std::runtime_error("WebSocket 握手响应头过大");
+    }
+
+    std::string head(reinterpret_cast<const char*>(raw.data()), hdr_end);
+    auto eol = head.find("\r\n");
+    std::string status_line = head.substr(0, eol);
+    if (!status_line.contains(" 101 ") && !status_line.contains(" 101\r")) {
+        throw std::runtime_error("WebSocket 升级失败: " + status_line);
+    }
+
+    std::string accept_src = ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    auto digest = crypto::sha1(reinterpret_cast<const uint8_t*>(accept_src.data()), accept_src.size());
+    std::string expected_accept = base64_encode(digest.data(), digest.size());
+
+    size_t pos = eol + 2;
+    std::string got_accept;
+    while (pos < head.size()) {
+        auto next = head.find("\r\n", pos);
+        if (next == std::string::npos || next == pos) break;
+        auto line = std::string_view(head).substr(pos, next - pos);
+        auto colon = line.find(':');
+        if (colon != std::string_view::npos) {
+            auto k = to_lower_ascii(trim_ascii(line.substr(0, colon)));
+            if (k == "sec-websocket-accept") {
+                got_accept = trim_ascii(line.substr(colon + 1));
+            }
+        }
+        pos = next + 2;
+    }
+    if (got_accept != expected_accept) {
+        throw std::runtime_error("WebSocket Accept 校验失败");
+    }
+
+    if (hdr_end < raw.size()) {
+        ws.rx_buf_.assign(raw.begin() + static_cast<ptrdiff_t>(hdr_end), raw.end());
+    }
+    (void)timeout_ms;
+    trace("ws: upgraded %s in %lldms", u.host.c_str(), static_cast<long long>(steady_now_ms() - t_start));
+}
+
+bool WsClient::readable(int timeout_ms) const {
+    if (has_pending()) return true;
+    if (!stream_.valid()) return false;
+    struct pollfd pfd{};
+    pfd.fd = stream_.fd();
+    pfd.events = POLLIN;
+    return ::poll(&pfd, 1, timeout_ms) > 0;
+}
+
+bool WsClient::idle_check() {
+    if (closed_ || !stream_.valid()) return false;
+    try {
+        while (readable(0)) {
+            // Processes pings/pongs; a data message on an idle connection is unexpected.
+            if (auto m = recv_opt(1)) {
+                if (trace_enabled()) {
+                    std::string s(reinterpret_cast<const char*>(m->data()), std::min<size_t>(m->size(), 300));
+                    for (char& c : s) if (static_cast<unsigned char>(c) < 0x20) c = '.';
+                    trace("ws: idle_check got unexpected message (%zu bytes): %s", m->size(), s.c_str());
+                }
+                return false;
+            }
+            if (!has_pending() && !readable(0)) break;
+        }
+        return true;
+    } catch (const std::exception& e) {
+        trace("ws: idle_check: connection dead (%s)", e.what());
+        return false;
+    }
+}
+
+void WsClient::compact_rx() {
+    if (rx_pos_ > 0) {
+        if (rx_pos_ >= rx_buf_.size()) {
+            rx_buf_.clear();
+        } else if (rx_pos_ >= 4096) {
+            rx_buf_.erase(rx_buf_.begin(), rx_buf_.begin() + static_cast<ptrdiff_t>(rx_pos_));
+        } else {
+            return;
+        }
+        rx_pos_ = 0;
+    }
+}
+
+bool WsClient::ensure_bytes(size_t need, int64_t deadline_ms) {
+    while (rx_buf_.size() - rx_pos_ < need) {
+        int rem = remaining_ms(deadline_ms);
+        if (rem <= 0 && !stream_.has_buffered()) {
+            return false;
+        }
+        uint8_t tmp[8192];
+        ssize_t n = stream_.read_some(tmp, sizeof(tmp), rem);
+        if (n == -2) return false;
+        if (n == 0) throw std::runtime_error("连接已断开");
+        rx_buf_.insert(rx_buf_.end(), tmp, tmp + n);
+    }
+    return true;
+}
+
+void WsClient::send_frame(uint8_t opcode, const uint8_t* data, size_t len, int timeout_ms) {
+    std::vector<uint8_t> frame;
+    frame.reserve(14 + len);
+    frame.push_back(static_cast<uint8_t>(0x80 | (opcode & 0x0F)));
+    if (len < 126) {
+        frame.push_back(static_cast<uint8_t>(0x80 | len));
+    } else if (len <= 0xFFFF) {
+        frame.push_back(0x80 | 126);
+        frame.push_back(static_cast<uint8_t>((len >> 8) & 0xFF));
+        frame.push_back(static_cast<uint8_t>(len & 0xFF));
+    } else {
+        frame.push_back(0x80 | 127);
+        for (int i = 7; i >= 0; --i) {
+            frame.push_back(static_cast<uint8_t>((static_cast<uint64_t>(len) >> (8 * i)) & 0xFF));
+        }
+    }
+    uint8_t mask[4];
+    random_bytes(mask, 4);
+    frame.insert(frame.end(), mask, mask + 4);
+    size_t base = frame.size();
+    frame.resize(base + len);
+    for (size_t i = 0; i < len; ++i) {
+        frame[base + i] = data[i] ^ mask[i & 3];
+    }
+    stream_.write_all(frame.data(), frame.size(), timeout_ms);
+}
+
+void WsClient::send_binary(const uint8_t* data, size_t len, int timeout_ms) {
+    send_frame(0x02, data, len, timeout_ms);
+}
+
+void WsClient::send_binary(const std::vector<uint8_t>& data, int timeout_ms) {
+    send_binary(data.data(), data.size(), timeout_ms);
+}
+
+void WsClient::send_text(std::string_view text, int timeout_ms) {
+    send_frame(0x01, reinterpret_cast<const uint8_t*>(text.data()), text.size(), timeout_ms);
+}
+
+void WsClient::send_ping(int timeout_ms) {
+    send_frame(0x09, nullptr, 0, timeout_ms);
+}
+
+void WsClient::close() {
+    if (!closed_ && stream_.valid()) {
+        closed_ = true;
+        try {
+            send_frame(0x08, nullptr, 0, 2000);
+        } catch (...) {
+        }
+    }
+    stream_.close();
+}
+
+std::optional<std::vector<uint8_t>> WsClient::recv_opt(int timeout_ms) {
+    int64_t deadline = steady_now_ms() + timeout_ms;
+    std::vector<uint8_t> message;
+    bool in_fragment = false;
+
+    while (true) {
+        if (!ensure_bytes(2, deadline)) {
+            if (!in_fragment) return std::nullopt;
+            throw std::runtime_error("服务器响应超时");
+        }
+        uint8_t b0 = rx_buf_[rx_pos_];
+        uint8_t b1 = rx_buf_[rx_pos_ + 1];
+        bool fin = (b0 & 0x80) != 0;
+        uint8_t opcode = b0 & 0x0F;
+        bool masked = (b1 & 0x80) != 0;
+        uint64_t plen = b1 & 0x7F;
+        size_t hdr_len = 2;
+        if (plen == 126) hdr_len += 2;
+        else if (plen == 127) hdr_len += 8;
+        if (masked) hdr_len += 4;
+
+        if (!ensure_bytes(hdr_len, deadline)) {
+            throw std::runtime_error("服务器响应超时");
+        }
+        size_t off = rx_pos_ + 2;
+        if (plen == 126) {
+            plen = (static_cast<uint64_t>(rx_buf_[off]) << 8) | rx_buf_[off + 1];
+            off += 2;
+        } else if (plen == 127) {
+            plen = 0;
+            for (int i = 0; i < 8; ++i) {
+                plen = (plen << 8) | rx_buf_[off + i];
+            }
+            off += 8;
+        }
+        uint8_t mask[4]{};
+        if (masked) {
+            std::memcpy(mask, rx_buf_.data() + off, 4);
+            off += 4;
+        }
+        if (plen > 32 * 1024 * 1024) {
+            throw std::runtime_error("WebSocket 帧过大");
+        }
+        if (!ensure_bytes(hdr_len + static_cast<size_t>(plen), deadline)) {
+            throw std::runtime_error("服务器响应超时");
+        }
+
+        std::vector<uint8_t> payload(static_cast<size_t>(plen));
+        if (plen > 0) {
+            std::memcpy(payload.data(), rx_buf_.data() + off, static_cast<size_t>(plen));
+            if (masked) {
+                for (size_t i = 0; i < plen; ++i) payload[i] ^= mask[i & 3];
+            }
+        }
+        rx_pos_ += hdr_len + static_cast<size_t>(plen);
+        compact_rx();
+
+        if (opcode == 0x08) {
+            closed_ = true;
+            throw std::runtime_error("服务器关闭了连接");
+        }
+        if (opcode == 0x09) {
+            try {
+                send_frame(0x0A, payload.data(), payload.size(), 5000);
+            } catch (...) {
+            }
+            continue;
+        }
+        if (opcode == 0x0A) {
+            continue;
+        }
+        if (opcode == 0x01 || opcode == 0x02) {
+            if (fin && !in_fragment) {
+                return payload;
+            }
+            message = std::move(payload);
+            in_fragment = true;
+            if (fin) return message;
+        } else if (opcode == 0x00 && in_fragment) {
+            message.insert(message.end(), payload.begin(), payload.end());
+            if (fin) return message;
+        }
+    }
+}
+
+std::vector<uint8_t> WsClient::recv(int timeout_ms) {
+    auto r = recv_opt(timeout_ms);
+    if (!r.has_value()) {
+        throw std::runtime_error("服务器响应超时");
+    }
+    return std::move(*r);
+}
+
+} // namespace vk::net

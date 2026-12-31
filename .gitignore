@@ -1,0 +1,6 @@
+build/
+data/
+.env
+*.o
+*.d
+.DS_Store

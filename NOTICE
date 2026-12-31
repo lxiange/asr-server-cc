@@ -1,0 +1,22 @@
+voicekey-asr-server (C++23 / FTLC Static Rewrite)
+Licensed under the Apache License, Version 2.0.
+
+This project is a C++23 rewrite of:
+  voicekey-asr-server (https://github.com/lln556/voicekey-asr-server)
+  which itself derives ASR engine protocols from:
+  VoiceKey (https://github.com/J3n5en/voicekey)
+  Licensed under the Apache License, Version 2.0.
+
+Vendored third-party libraries (statically compiled with FTLC):
+  - libopus 1.5.2 (https://github.com/xiph/opus)
+    Licensed under the BSD 3-Clause License (see third_party/opus/COPYING).
+  - Mbed TLS 3.6.8 (https://github.com/Mbed-TLS/mbedtls)
+    Licensed under the Apache License, Version 2.0 (see third_party/mbedtls/LICENSE).
+
+Key changes in this C++23 rewrite:
+  - Reimplemented all 6 cloud ASR engines (wetype, qwen, doubao, iflytek, baidu, sogou),
+    HTTP/1.1 OpenAI-compatible server, WAV decoder/resampler, protobuf, JSON, WebSocket,
+    and cryptographic primitives (MD5, SHA-1, SHA-256, HMAC, AES-128-CBC, AES-256-ECB,
+    CRC32, raw Deflate, Snappy, secp128r1 ECDH) in self-contained C++23.
+  - Statically links vendored libopus and Mbed TLS compiled directly with FTLC—no
+    `-fdlopen` and no external libssl/libopus runtime shared libraries required.
