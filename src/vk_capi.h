@@ -32,6 +32,10 @@ void vk_ctx_set_keepwarm(vk_ctx_t* ctx, bool enabled);
 // Notify the context that macOS woke from sleep: sweeps dead pooled sockets and re-prewarms.
 void vk_ctx_on_wake(vk_ctx_t* ctx);
 
+// Measure TCP connect RTT (in ms) to the API endpoint for `model`.
+// Returns >= 1 on success, or -1 on timeout / failure / unknown model.
+int vk_ping_model_ms(const char* model, int timeout_ms);
+
 // Batch transcription of 16 kHz mono float PCM samples in [-1.0, 1.0].
 // Returns 0 on success (sets *out_text), non-zero on error (sets *out_error).
 // Caller must free *out_text / *out_error with vk_free_string().

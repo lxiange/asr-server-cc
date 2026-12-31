@@ -95,6 +95,9 @@ void prewarm(const std::string& host, uint16_t port = 443, bool tls = true, size
 void sweep();
 } // namespace pool
 
+// Measures TCP handshake RTT (in ms) to host:port. Returns >= 0 on success, -1 on failure/timeout.
+int tcp_ping_ms(const std::string& host, uint16_t port = 443, int timeout_ms = 3000);
+
 struct HttpResponse {
     int status = 0;
     std::map<std::string, std::string> headers; // lowercased header names

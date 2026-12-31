@@ -313,6 +313,21 @@ void vk_ctx_on_wake(vk_ctx_t* ctx) {
     }
 }
 
+int vk_ping_model_ms(const char* model, int timeout_ms) {
+    try {
+        std::string norm = normalize_model(model ? std::string_view(model) : std::string_view{}, "wetype");
+        const char* host = "wetype.weixin.qq.com";
+        if (norm == "qwen") host = "voice-input.qianwen.com";
+        else if (norm == "doubao") host = "frontier-audio-ime-ws.doubao.com";
+        else if (norm == "iflytek") host = "100ime-iat-api.xfyun.cn";
+        else if (norm == "baidu") host = "vse.baidu.com";
+        else if (norm == "sogou") host = "ltalk.speech.sogou.com";
+        return vk::net::tcp_ping_ms(host, 443, timeout_ms > 0 ? timeout_ms : 3000);
+    } catch (...) {
+        return -1;
+    }
+}
+
 int vk_transcribe_batch(
     vk_ctx_t* ctx,
     const char* model,

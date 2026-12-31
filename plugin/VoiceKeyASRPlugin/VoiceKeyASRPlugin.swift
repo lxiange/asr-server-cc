@@ -30,6 +30,13 @@ enum VoiceKeyTranscriptionMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum VoiceKeyPingState: Equatable, Sendable {
+    case idle
+    case pinging
+    case ok(Int)
+    case failed
+}
+
 private struct VoiceKeyModelSpec: Sendable {
     let id: String
     let displayName: String
@@ -264,6 +271,7 @@ final class VoiceKeyASRPlugin: NSObject,
         var mode: VoiceKeyTranscriptionMode = .streaming
         var keepWarm: Bool = true
         var wakeObserver: NSObjectProtocol?
+        var latencies: [String: VoiceKeyPingState] = [:]
     }
 
     private let state = OSAllocatedUnfairLock(initialState: ConfigState())
@@ -374,6 +382,26 @@ final class VoiceKeyASRPlugin: NSObject,
         state.withLock { $0.core?.dataDirectory.path }
     }
 
+    var cachedLatencies: [String: VoiceKeyPingState] {
+        state.withLock { $0.latencies }
+    }
+
+    func pingModel(_ modelId: String, timeoutMs: Int32 = 3000) async -> VoiceKeyPingState {
+        let ms: Int32 = await withCheckedContinuation { cont in
+            workQueue.async {
+                let result = vk_ping_model_ms(modelId, timeoutMs)
+                cont.resume(returning: result)
+            }
+        }
+        let pingState: VoiceKeyPingState = ms >= 0 ? .ok(Int(ms)) : .failed
+        let host: HostServices? = state.withLock { st in
+            st.latencies[modelId] = pingState
+            return st.host
+        }
+        host?.notifyCapabilitiesChanged()
+        return pingState
+    }
+
     // MARK: - TranscriptionEnginePlugin
 
     var providerId: String { "voicekey-asr" }
@@ -381,11 +409,21 @@ final class VoiceKeyASRPlugin: NSObject,
     var isConfigured: Bool { true }
 
     var transcriptionModels: [PluginModelInfo] {
-        voiceKeyModels.map { spec in
-            PluginModelInfo(
+        let latencies = cachedLatencies
+        return voiceKeyModels.map { spec in
+            let detail: String
+            switch latencies[spec.id] {
+            case .ok(let ms):
+                detail = "\(spec.subtitle) · \(ms) ms"
+            case .failed:
+                detail = "\(spec.subtitle) · Timeout"
+            default:
+                detail = spec.subtitle
+            }
+            return PluginModelInfo(
                 id: spec.id,
                 displayName: spec.displayName,
-                sizeDescription: spec.subtitle,
+                sizeDescription: detail,
                 languageCount: 2
             )
         }
@@ -536,26 +574,70 @@ private struct VoiceKeyASRSettingsView: View {
     @State private var selectedModel: String
     @State private var mode: VoiceKeyTranscriptionMode
     @State private var keepWarm: Bool
+    @State private var latencies: [String: VoiceKeyPingState]
+    @State private var isPinging = false
+    @State private var pingGeneration = 0
 
     init(plugin: VoiceKeyASRPlugin) {
         self.plugin = plugin
         _selectedModel = State(initialValue: plugin.selectedModelId ?? "wetype")
         _mode = State(initialValue: plugin.transcriptionMode)
         _keepWarm = State(initialValue: plugin.keepWarmEnabled)
+        _latencies = State(initialValue: plugin.cachedLatencies)
     }
 
     var body: some View {
         Form {
-            Section("ASR Engine") {
-                Picker("Model", selection: $selectedModel) {
-                    ForEach(voiceKeyModels, id: \.id) { spec in
-                        Text(spec.displayName).tag(spec.id)
-                    }
-                }
-                .onChange(of: selectedModel) { _, newValue in
-                    plugin.selectModel(newValue)
-                }
+            Section {
+                ForEach(voiceKeyModels, id: \.id) { spec in
+                    Button {
+                        selectedModel = spec.id
+                        plugin.selectModel(spec.id)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: selectedModel == spec.id ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(selectedModel == spec.id ? Color.accentColor : Color.secondary)
 
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(spec.displayName)
+                                    .foregroundStyle(.primary)
+                                Text(spec.subtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            Spacer()
+
+                            latencyBadge(for: spec.id)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            } header: {
+                HStack {
+                    Text("Model")
+                    Spacer()
+                    Button {
+                        refreshLatencies()
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isPinging {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            Text("Test Latency")
+                        }
+                        .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(isPinging)
+                }
+            }
+
+            Section("Transcription Mode") {
                 Picker("Mode", selection: $mode) {
                     ForEach(VoiceKeyTranscriptionMode.allCases) { item in
                         Text(item.displayName).tag(item)
@@ -588,6 +670,73 @@ private struct VoiceKeyASRSettingsView: View {
             selectedModel = plugin.selectedModelId ?? "wetype"
             mode = plugin.transcriptionMode
             keepWarm = plugin.keepWarmEnabled
+            latencies = plugin.cachedLatencies
+            refreshLatencies()
+        }
+    }
+
+    @ViewBuilder
+    private func latencyBadge(for modelId: String) -> some View {
+        switch latencies[modelId] ?? .idle {
+        case .idle:
+            Text("—")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+        case .pinging:
+            ProgressView()
+                .controlSize(.small)
+        case .ok(let ms):
+            Text("\(ms) ms")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(latencyColor(ms))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(latencyColor(ms).opacity(0.12))
+                .clipShape(Capsule())
+        case .failed:
+            Text("Timeout")
+                .font(.caption)
+                .foregroundStyle(.red)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.red.opacity(0.12))
+                .clipShape(Capsule())
+        }
+    }
+
+    private func latencyColor(_ ms: Int) -> Color {
+        if ms < 120 { return .green }
+        if ms < 250 { return .orange }
+        return .red
+    }
+
+    private func refreshLatencies() {
+        pingGeneration += 1
+        let gen = pingGeneration
+        isPinging = true
+        for spec in voiceKeyModels {
+            latencies[spec.id] = .pinging
+        }
+
+        Task {
+            await withTaskGroup(of: (String, VoiceKeyPingState).self) { group in
+                for spec in voiceKeyModels {
+                    group.addTask {
+                        let result = await plugin.pingModel(spec.id)
+                        return (spec.id, result)
+                    }
+                }
+                for await (modelId, result) in group {
+                    await MainActor.run {
+                        guard pingGeneration == gen else { return }
+                        latencies[modelId] = result
+                    }
+                }
+            }
+            await MainActor.run {
+                guard pingGeneration == gen else { return }
+                isPinging = false
+            }
         }
     }
 }

@@ -291,6 +291,81 @@ int tcp_connect_timeout(const std::string& host, uint16_t port, int timeout_ms) 
     return connected_fd;
 }
 
+} // namespace
+
+int tcp_ping_ms(const std::string& host, uint16_t port, int timeout_ms) {
+    try {
+        if (timeout_ms <= 0) timeout_ms = 3000;
+        int64_t deadline = steady_now_ms() + timeout_ms;
+        auto addrs = dns::resolve(host, timeout_ms);
+        if (addrs.empty()) return -1;
+
+        for (const auto& a : addrs) {
+            struct sockaddr_storage ss{};
+            socklen_t slen = 0;
+            if (a.family == AF_INET) {
+                auto* sin = reinterpret_cast<struct sockaddr_in*>(&ss);
+                sin->sin_family = AF_INET;
+                sin->sin_port = htons(port);
+                std::memcpy(&sin->sin_addr, a.addr, 4);
+                slen = sizeof(struct sockaddr_in);
+            } else if (a.family == AF_INET6) {
+                auto* sin6 = reinterpret_cast<struct sockaddr_in6*>(&ss);
+                sin6->sin6_family = AF_INET6;
+                sin6->sin6_port = htons(port);
+                std::memcpy(&sin6->sin6_addr, a.addr, 16);
+                slen = sizeof(struct sockaddr_in6);
+            } else {
+                continue;
+            }
+
+            int fd = ::socket(a.family, SOCK_STREAM, 0);
+            if (fd < 0) continue;
+
+            int one = 1;
+            ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+            ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+            set_nonblocking(fd, true);
+
+            auto t0 = std::chrono::steady_clock::now();
+            int c = ::connect(fd, reinterpret_cast<struct sockaddr*>(&ss), slen);
+            bool ok = false;
+            if (c == 0) {
+                ok = true;
+            } else if (errno == EINPROGRESS) {
+                int rem = remaining_ms(deadline);
+                if (rem > 0) {
+                    struct pollfd pfd{};
+                    pfd.fd = fd;
+                    pfd.events = POLLOUT;
+                    int pr = ::poll(&pfd, 1, rem);
+                    if (pr > 0) {
+                        int so_err = 0;
+                        socklen_t errlen = sizeof(so_err);
+                        ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &errlen);
+                        ok = (so_err == 0);
+                    }
+                }
+            }
+            auto t1 = std::chrono::steady_clock::now();
+            ::close(fd);
+
+            if (ok) {
+                auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+                return static_cast<int>(ms < 1 ? 1 : ms);
+            }
+            if (remaining_ms(deadline) <= 0) break;
+        }
+        return -1;
+    } catch (...) {
+        return -1;
+    }
+}
+
+namespace {
+
 std::string build_http_request(const std::string& method,
                                const ParsedUrl& u,
                                const Headers& extra,
