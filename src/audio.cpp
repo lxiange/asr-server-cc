@@ -63,7 +63,8 @@ bool is_fast_mode() {
 // ============================================================
 // AudioChannel
 // ============================================================
-AudioChannel::AudioChannel(size_t max_queue) : max_queue_(max_queue) {
+AudioChannel::AudioChannel(size_t max_queue, bool streaming)
+    : max_queue_(max_queue), streaming_(streaming) {
     if (::pipe(wake_pipe_) == 0) {
         set_nb(wake_pipe_[0]);
         set_nb(wake_pipe_[1]);
@@ -157,8 +158,11 @@ bool AudioChannel::try_recv(std::vector<int16_t>& out, bool* eof) {
 // ============================================================
 Lead::Lead(std::shared_ptr<AudioChannel> upstream)
     : upstream_(std::move(upstream)),
-      out_(std::make_shared<AudioChannel>(is_fast_mode() ? 64 : 1)) {
-    bool fast = is_fast_mode();
+      out_(std::make_shared<AudioChannel>((is_fast_mode() || upstream_->is_streaming()) ? 64 : 1,
+                                          upstream_->is_streaming())) {
+    // In streaming mode frames already arrive at real-time pace from the client, so emit
+    // leading silence immediately and forward live frames without adding extra sleep latency.
+    bool fast = is_fast_mode() || upstream_->is_streaming();
     worker_ = std::thread([this, fast]() {
         auto next = std::chrono::steady_clock::now();
         auto emit = [&](std::vector<int16_t> frame) -> bool {

@@ -1,14 +1,17 @@
 #include "http_server.hpp"
+#include "crypto.hpp"
 #include "util.hpp"
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <stdexcept>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -21,6 +24,7 @@ namespace {
 
 const char* status_reason(int code) {
     switch (code) {
+        case 101: return "Switching Protocols";
         case 200: return "OK";
         case 400: return "Bad Request";
         case 401: return "Unauthorized";
@@ -97,6 +101,12 @@ size_t find_bytes(const std::vector<uint8_t>& hay, size_t from, const std::strin
     return static_cast<size_t>(it - hay.begin());
 }
 
+[[maybe_unused]] int64_t steady_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 } // namespace
 
 std::optional<std::string> Request::header(std::string_view lower_name) const {
@@ -113,6 +123,209 @@ Response Response::text(int status, std::string body) {
     return Response{status, "text/plain; charset=utf-8", std::move(body)};
 }
 
+// ============================================================
+// WsServerConn (RFC 6455)
+// ============================================================
+WsServerConn::WsServerConn(int fd, std::vector<uint8_t> initial_rx)
+    : rx_buf_(std::move(initial_rx)), fd_(fd) {}
+
+WsServerConn::~WsServerConn() {
+    closed_.store(true, std::memory_order_relaxed);
+}
+
+void WsServerConn::compact_rx() {
+    if (rx_pos_ > 0) {
+        if (rx_pos_ >= rx_buf_.size()) {
+            rx_buf_.clear();
+            rx_pos_ = 0;
+        } else if (rx_pos_ >= 4096) {
+            rx_buf_.erase(rx_buf_.begin(), rx_buf_.begin() + static_cast<ptrdiff_t>(rx_pos_));
+            rx_pos_ = 0;
+        }
+    }
+}
+
+bool WsServerConn::send_frame(uint8_t opcode, const uint8_t* data, size_t len) {
+    std::lock_guard<std::mutex> lk(send_mu_);
+    if (closed_.load(std::memory_order_relaxed) || fd_ < 0) return false;
+
+    std::vector<uint8_t> frame;
+    frame.reserve(10 + len);
+    frame.push_back(static_cast<uint8_t>(0x80 | (opcode & 0x0F)));
+    if (len < 126) {
+        frame.push_back(static_cast<uint8_t>(len));
+    } else if (len <= 0xFFFF) {
+        frame.push_back(126);
+        frame.push_back(static_cast<uint8_t>((len >> 8) & 0xFF));
+        frame.push_back(static_cast<uint8_t>(len & 0xFF));
+    } else {
+        frame.push_back(127);
+        for (int i = 7; i >= 0; --i) {
+            frame.push_back(static_cast<uint8_t>((static_cast<uint64_t>(len) >> (8 * i)) & 0xFF));
+        }
+    }
+    if (len > 0 && data) {
+        frame.insert(frame.end(), data, data + len);
+    }
+    bool ok = send_all_fd(fd_, frame.data(), frame.size());
+    if (!ok) closed_.store(true, std::memory_order_relaxed);
+    return ok;
+}
+
+bool WsServerConn::send_text(std::string_view text) {
+    return send_frame(0x01, reinterpret_cast<const uint8_t*>(text.data()), text.size());
+}
+
+bool WsServerConn::send_ping() {
+    return send_frame(0x09, nullptr, 0);
+}
+
+void WsServerConn::send_close(uint16_t code, std::string_view reason) {
+    if (closed_.exchange(true, std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lk(send_mu_);
+    if (fd_ < 0) return;
+    std::vector<uint8_t> payload;
+    payload.reserve(2 + reason.size());
+    payload.push_back(static_cast<uint8_t>((code >> 8) & 0xFF));
+    payload.push_back(static_cast<uint8_t>(code & 0xFF));
+    payload.insert(payload.end(), reason.begin(), reason.end());
+
+    std::vector<uint8_t> frame;
+    frame.reserve(4 + payload.size());
+    frame.push_back(0x88);
+    frame.push_back(static_cast<uint8_t>(std::min<size_t>(payload.size(), 125)));
+    frame.insert(frame.end(), payload.begin(), payload.begin() + static_cast<ptrdiff_t>(frame.back()));
+    send_all_fd(fd_, frame.data(), frame.size());
+}
+
+bool WsServerConn::ensure_bytes(size_t need, int timeout_ms, bool* timed_out) {
+    int64_t deadline = (timeout_ms >= 0) ? (steady_now_ms() + timeout_ms) : -1;
+    while (rx_buf_.size() - rx_pos_ < need) {
+        if (closed_.load(std::memory_order_relaxed) || fd_ < 0) return false;
+        int wait_ms = -1;
+        if (deadline >= 0) {
+            int64_t rem = deadline - steady_now_ms();
+            if (rem <= 0) {
+                if (timed_out) *timed_out = true;
+                return false;
+            }
+            wait_ms = static_cast<int>(rem);
+        }
+        struct pollfd pfd{};
+        pfd.fd = fd_;
+        pfd.events = POLLIN;
+        int pr = ::poll(&pfd, 1, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            closed_.store(true, std::memory_order_relaxed);
+            return false;
+        }
+        if (pr == 0) {
+            if (timed_out) *timed_out = true;
+            return false;
+        }
+        uint8_t tmp[16384];
+        ssize_t n = ::recv(fd_, tmp, sizeof(tmp), 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            closed_.store(true, std::memory_order_relaxed);
+            return false;
+        }
+        rx_buf_.insert(rx_buf_.end(), tmp, tmp + n);
+    }
+    return true;
+}
+
+std::optional<WsMessage> WsServerConn::recv(int timeout_ms, bool* timed_out) {
+    if (timed_out) *timed_out = false;
+    std::string message;
+    bool in_fragment = false;
+    bool msg_binary = false;
+
+    while (true) {
+        bool to = false;
+        if (!ensure_bytes(2, in_fragment ? 10000 : timeout_ms, &to)) {
+            if (to && !in_fragment && timed_out) *timed_out = true;
+            return std::nullopt;
+        }
+        uint8_t b0 = rx_buf_[rx_pos_];
+        uint8_t b1 = rx_buf_[rx_pos_ + 1];
+        bool fin = (b0 & 0x80) != 0;
+        uint8_t opcode = b0 & 0x0F;
+        bool masked = (b1 & 0x80) != 0;
+        uint64_t plen = b1 & 0x7F;
+        size_t hdr_len = 2;
+        if (plen == 126) hdr_len += 2;
+        else if (plen == 127) hdr_len += 8;
+        if (masked) hdr_len += 4;
+
+        if (!ensure_bytes(hdr_len, 10000, nullptr)) return std::nullopt;
+        size_t off = rx_pos_ + 2;
+        if (plen == 126) {
+            plen = (static_cast<uint64_t>(rx_buf_[off]) << 8) | rx_buf_[off + 1];
+            off += 2;
+        } else if (plen == 127) {
+            plen = 0;
+            for (int i = 0; i < 8; ++i) {
+                plen = (plen << 8) | rx_buf_[off + i];
+            }
+            off += 8;
+        }
+        uint8_t mask[4]{};
+        if (masked) {
+            std::memcpy(mask, rx_buf_.data() + off, 4);
+            off += 4;
+        }
+        if (plen > 16 * 1024 * 1024) {
+            send_close(1009, "Message too big");
+            return std::nullopt;
+        }
+        if (!ensure_bytes(hdr_len + static_cast<size_t>(plen), 15000, nullptr)) {
+            return std::nullopt;
+        }
+
+        std::string payload(static_cast<size_t>(plen), '\0');
+        if (plen > 0) {
+            std::memcpy(payload.data(), rx_buf_.data() + off, static_cast<size_t>(plen));
+            if (masked) {
+                for (size_t i = 0; i < plen; ++i) {
+                    payload[i] = static_cast<char>(static_cast<uint8_t>(payload[i]) ^ mask[i & 3]);
+                }
+            }
+        }
+        rx_pos_ += hdr_len + static_cast<size_t>(plen);
+        compact_rx();
+
+        if (opcode == 0x08) { // Close
+            send_close(1000, "");
+            return std::nullopt;
+        }
+        if (opcode == 0x09) { // Ping -> reply Pong
+            send_frame(0x0A, reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
+            continue;
+        }
+        if (opcode == 0x0A) { // Pong
+            continue;
+        }
+        if (opcode == 0x01 || opcode == 0x02) {
+            bool is_bin = (opcode == 0x02);
+            if (fin && !in_fragment) {
+                return WsMessage{std::move(payload), is_bin};
+            }
+            message = std::move(payload);
+            msg_binary = is_bin;
+            in_fragment = true;
+            if (fin) return WsMessage{std::move(message), msg_binary};
+        } else if (opcode == 0x00 && in_fragment) {
+            message.append(payload);
+            if (fin) return WsMessage{std::move(message), msg_binary};
+        }
+    }
+}
+
+// ============================================================
+// Multipart parser
+// ============================================================
 std::vector<MultipartField> parse_multipart(std::string_view content_type,
                                             const std::vector<uint8_t>& body) {
     auto boundary_opt = extract_param(content_type, "boundary");
@@ -140,7 +353,6 @@ std::vector<MultipartField> parse_multipart(std::string_view content_type,
             throw std::runtime_error("multipart 分隔符格式无效");
         }
 
-        // Find end of part headers
         size_t hdr_end = find_bytes(body, pos, "\r\n\r\n");
         size_t sep_len = 4;
         if (hdr_end == std::string::npos) {
@@ -165,7 +377,6 @@ std::vector<MultipartField> parse_multipart(std::string_view content_type,
             data_end -= 1;
         }
 
-        // Parse Content-Disposition
         std::string disp;
         size_t hp = 0;
         while (hp < hdrs.size()) {
@@ -200,6 +411,9 @@ std::vector<MultipartField> parse_multipart(std::string_view content_type,
     return fields;
 }
 
+// ============================================================
+// Server
+// ============================================================
 Server::Server(std::string host, uint16_t port, size_t max_body_bytes, Handler handler)
     : host_(std::move(host)), max_body_bytes_(max_body_bytes), handler_(std::move(handler)), port_(port) {}
 
@@ -208,6 +422,11 @@ Server::~Server() {
         ::close(listen_fd_);
         listen_fd_ = -1;
     }
+}
+
+void Server::set_ws_handler(WsAuthHandler auth_handler, WsHandler ws_handler) {
+    ws_auth_ = std::move(auth_handler);
+    ws_handler_ = std::move(ws_handler);
 }
 
 void Server::handle_client(int fd) {
@@ -266,7 +485,12 @@ void Server::handle_client(int fd) {
         req.method = req_line.substr(0, sp1);
         std::string target = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
         auto qmark = target.find('?');
-        req.path = (qmark == std::string::npos) ? target : target.substr(0, qmark);
+        if (qmark == std::string::npos) {
+            req.path = target;
+        } else {
+            req.path = target.substr(0, qmark);
+            req.query = target.substr(qmark + 1);
+        }
 
         size_t pos = eol + 2;
         while (pos < head.size()) {
@@ -286,14 +510,56 @@ void Server::handle_client(int fd) {
             pos = next + 2;
         }
 
+        size_t body_off = hdr_end + 4;
+        std::vector<uint8_t> rem(buf.begin() + static_cast<ptrdiff_t>(body_off), buf.end());
+
+        // Check WebSocket Upgrade (RFC 6455)
+        auto upgrade_hdr = req.header("upgrade");
+        auto ws_key = req.header("sec-websocket-key");
+        if (ws_handler_ && req.method == "GET" && upgrade_hdr && ws_key &&
+            to_lower_ascii(*upgrade_hdr).contains("websocket")) {
+            std::string selected_proto;
+            if (ws_auth_) {
+                if (auto rej = ws_auth_(req, selected_proto)) {
+                    write_response(fd, *rej);
+                    close_fd();
+                    return;
+                }
+            }
+            std::string accept_src = *ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+            auto digest = crypto::sha1(reinterpret_cast<const uint8_t*>(accept_src.data()), accept_src.size());
+            std::string accept = base64_encode(digest.data(), digest.size());
+
+            std::string hs;
+            hs.reserve(256);
+            hs += "HTTP/1.1 101 Switching Protocols\r\n";
+            hs += "Upgrade: websocket\r\n";
+            hs += "Connection: Upgrade\r\n";
+            hs += "Sec-WebSocket-Accept: " + accept + "\r\n";
+            if (!selected_proto.empty()) {
+                hs += "Sec-WebSocket-Protocol: " + selected_proto + "\r\n";
+            }
+            hs += "\r\n";
+            if (!send_all_fd(fd, hs.data(), hs.size())) {
+                close_fd();
+                return;
+            }
+
+            // Clear blocking SO_RCVTIMEO (WsServerConn uses poll())
+            struct timeval no_tv{};
+            ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &no_tv, sizeof(no_tv));
+
+            WsServerConn conn(fd, std::move(rem));
+            ws_handler_(req, conn);
+            close_fd();
+            return;
+        }
+
         // Handle Expect: 100-continue (used by curl -F for uploads > 1KB)
         if (auto exp = req.header("expect"); exp && to_lower_ascii(*exp).contains("100-continue")) {
             static const char k100[] = "HTTP/1.1 100 Continue\r\n\r\n";
             send_all_fd(fd, k100, sizeof(k100) - 1);
         }
-
-        size_t body_off = hdr_end + 4;
-        std::vector<uint8_t> rem(buf.begin() + static_cast<ptrdiff_t>(body_off), buf.end());
 
         auto te = req.header("transfer-encoding");
         bool is_chunked = te && to_lower_ascii(*te).contains("chunked");

@@ -379,6 +379,7 @@ void WeTypeEngine::prewarm() {
 }
 
 std::string WeTypeEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, PartialFn partial) {
+    const bool streaming = audio_ch->is_streaming();
     audio::Lead lead(std::move(audio_ch));
     active_.fetch_add(1);
     std::unique_ptr<std::atomic<int>, void (*)(std::atomic<int>*)> active_guard(
@@ -431,11 +432,20 @@ std::string WeTypeEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Par
         send_pkt(&framed, seq, is_end);
     };
 
-    size_t packets_per_req = audio::is_fast_mode() ? 200 : kPacketsPerRequest;
+    size_t packets_per_req = (!streaming && audio::is_fast_mode()) ? 200 : kPacketsPerRequest;
     Opus enc(Opus::AUDIO, 64000, 9);
     std::vector<std::vector<uint8_t>> packets;
     while (auto frame = lead.recv()) {
         packets.push_back(enc.encode(*frame));
+        if (streaming) {
+            // Drain any frames already queued while waiting on the previous RTT so high-RTT
+            // live streaming never builds a multi-second backlog.
+            std::vector<int16_t> extra;
+            bool eof = false;
+            while (packets.size() < 200 && lead.try_recv(extra, &eof)) {
+                packets.push_back(enc.encode(extra));
+            }
+        }
         if (packets.size() >= packets_per_req) {
             upload(packets, false);
             packets.clear();

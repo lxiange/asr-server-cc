@@ -36,9 +36,9 @@ CORE_SRCS := \
 	src/baidu.cpp \
 	src/sogou.cpp
 
-SERVER_SRCS := $(CORE_SRCS) src/http_server.cpp src/vk_server.cpp
+SERVER_SRCS := $(CORE_SRCS) src/http_server.cpp src/realtime.cpp src/vk_server.cpp
 CLI_SRCS    := $(CORE_SRCS) src/vk_test.cpp
-TEST_SRCS   := $(CORE_SRCS) src/http_server.cpp tests/unit_tests.cpp
+TEST_SRCS   := $(CORE_SRCS) src/http_server.cpp src/realtime.cpp tests/unit_tests.cpp
 
 BUILD_DIR := build
 LIBS      := $(BUILD_DIR)/libopus.a $(BUILD_DIR)/libmbedtls.a

@@ -100,6 +100,7 @@ void SogouEngine::prewarm() {
 }
 
 std::string SogouEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, PartialFn partial) {
+    const bool streaming = audio_ch->is_streaming();
     audio::Lead lead(std::move(audio_ch));
     std::string imei = load_sogou_imei();
     // The server dedups requests by (device, start_time, sequence_no): concurrent requests that start
@@ -123,7 +124,7 @@ std::string SogouEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Part
     // with punctuation ("decoded_completely"); without it the tail of the utterance is lost.
     // In fast (file) mode we send large batches: each POST costs one round trip, and small batches
     // sent faster than real time make the server fail with socket_read_failed.
-    const size_t pack = audio::is_fast_mode() ? kFastPack : kPack;
+    const size_t pack = (!streaming && audio::is_fast_mode()) ? kFastPack : kPack;
     int64_t seq = 1;
     std::string text;
     std::optional<std::vector<uint8_t>> ready;  // full batch held back until we know it isn't last

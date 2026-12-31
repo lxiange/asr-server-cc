@@ -7,6 +7,7 @@
 #include "net.hpp"
 #include "opus.hpp"
 #include "pb.hpp"
+#include "realtime.hpp"
 #include "util.hpp"
 
 #include <chrono>
@@ -292,6 +293,61 @@ void test_audio_and_multipart() {
     check_true(bd_pkt.size() > 8, "static_opus_baidu_encode_bd");
 }
 
+void test_realtime_helpers() {
+    using namespace vk;
+
+    // base64_decode roundtrip
+    std::string raw = "Hello, Realtime WebSocket API! \x00\x01\xfe\xff";
+    std::string b64 = base64_encode(raw);
+    auto dec = base64_decode(b64);
+    check_true(dec.has_value(), "base64_decode_ok");
+    check_eq(std::string(dec->begin(), dec->end()), raw, "base64_decode_roundtrip");
+    check_true(!base64_decode("invalid!!==").has_value(), "base64_decode_invalid");
+
+    // query string parsing
+    auto q = parse_query_string("intent=transcription&model=qwen&api_key=sk%2D123+abc");
+    check_eq(q["intent"], "transcription", "query_intent");
+    check_eq(q["model"], "qwen", "query_model");
+    check_eq(q["api_key"], "sk-123 abc", "query_decode");
+
+    // compute_delta incremental streaming
+    std::string emitted;
+    check_eq(realtime::compute_delta(emitted, "你好"), "你好", "delta_first");
+    check_eq(realtime::compute_delta(emitted, "你好"), "", "delta_noop");
+    check_eq(realtime::compute_delta(emitted, "你好世界"), "世界", "delta_append");
+    check_eq(realtime::compute_delta(emitted, "你好，世界今天"), "今天", "delta_revision_growth");
+
+    // G.711 mu-law / A-law silence & range
+    check_true(std::fabs(realtime::decode_ulaw(0xFF)) < 0.01f, "ulaw_silence");
+    check_true(std::fabs(realtime::decode_alaw(0xD5)) < 0.01f, "alaw_silence");
+
+    // check_upgrade auth & subprotocol
+    realtime::ServerHooks hooks;
+    hooks.api_key = "sk-secret";
+    hooks.default_model = "qwen";
+
+    http::Request req;
+    req.method = "GET";
+    req.path = "/wrong";
+    std::string proto;
+    auto rej404 = realtime::check_upgrade(hooks, req, proto);
+    check_true(rej404.has_value() && rej404->status == 404, "rt_auth_404");
+
+    req.path = "/v1/realtime";
+    auto rej401 = realtime::check_upgrade(hooks, req, proto);
+    check_true(rej401.has_value() && rej401->status == 401, "rt_auth_401");
+
+    req.headers["sec-websocket-protocol"] = "realtime, openai-insecure-api-key.sk-secret, openai-beta.realtime-v1";
+    auto ok_proto = realtime::check_upgrade(hooks, req, proto);
+    check_true(!ok_proto.has_value(), "rt_auth_subprotocol_ok");
+    check_eq(proto, "realtime", "rt_selected_subprotocol");
+
+    req.headers.clear();
+    req.query = "intent=transcription&api_key=sk-secret";
+    proto.clear();
+    check_true(!realtime::check_upgrade(hooks, req, proto).has_value(), "rt_auth_query_ok");
+}
+
 } // namespace
 
 int main() {
@@ -300,6 +356,7 @@ int main() {
     test_pb_and_json();
     test_engines_transcript();
     test_audio_and_multipart();
+    test_realtime_helpers();
 
     std::printf("Unit tests finished: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

@@ -352,6 +352,39 @@ std::string base64_encode(std::string_view s) {
     return base64_encode(reinterpret_cast<const uint8_t*>(s.data()), s.size());
 }
 
+std::optional<std::vector<uint8_t>> base64_decode(std::string_view s) {
+    auto val = [](unsigned char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+' || c == '-') return 62;
+        if (c == '/' || c == '_') return 63;
+        return -1;
+    };
+    std::vector<uint8_t> out;
+    out.reserve((s.size() * 3) / 4);
+    uint32_t acc = 0;
+    int bits = 0;
+    bool pad = false;
+    for (unsigned char c : s) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (c == '=') {
+            pad = true;
+            continue;
+        }
+        if (pad) return std::nullopt;
+        int v = val(c);
+        if (v < 0) return std::nullopt;
+        acc = (acc << 6) | static_cast<uint32_t>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFF));
+        }
+    }
+    return out;
+}
+
 std::string url_encode(std::string_view s) {
     static const char* kHex = "0123456789ABCDEF";
     std::string out;
@@ -365,6 +398,54 @@ std::string url_encode(std::string_view s) {
             out.push_back(kHex[b >> 4]);
             out.push_back(kHex[b & 0x0F]);
         }
+    }
+    return out;
+}
+
+std::string url_decode(std::string_view s) {
+    auto hex = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size()) {
+            int hi = hex(s[i + 1]);
+            int lo = hex(s[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        } else if (s[i] == '+') {
+            out.push_back(' ');
+            continue;
+        }
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
+std::map<std::string, std::string> parse_query_string(std::string_view query) {
+    std::map<std::string, std::string> out;
+    if (!query.empty() && query.front() == '?') query.remove_prefix(1);
+    size_t pos = 0;
+    while (pos < query.size()) {
+        auto amp = query.find('&', pos);
+        auto part = (amp == std::string_view::npos) ? query.substr(pos) : query.substr(pos, amp - pos);
+        if (!part.empty()) {
+            auto eq = part.find('=');
+            if (eq == std::string_view::npos) {
+                out[url_decode(part)] = "";
+            } else {
+                out[url_decode(part.substr(0, eq))] = url_decode(part.substr(eq + 1));
+            }
+        }
+        if (amp == std::string_view::npos) break;
+        pos = amp + 1;
     }
     return out;
 }

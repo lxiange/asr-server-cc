@@ -13,6 +13,7 @@ A static C++23 rewrite of [`lln556/voicekey-asr-server`](https://github.com/lln5
   - `GET /` & `GET /health`
   - `GET /v1/models`
   - `POST /v1/audio/transcriptions` (`json`, `text`, `verbose_json`, `srt`, `vtt`; up to 25 MB; WAV direct decode + optional `ffmpeg` fallback for MP3/M4A/OGG/WebM/FLAC)
+  - `WS /v1/realtime` — OpenAI Realtime streaming transcription WebSocket API (streams audio live to all 6 upstream engines and emits incremental `conversation.item.input_audio_transcription.delta` and `.completed` events)
 
 ## Supported Models (`model`)
 
@@ -57,6 +58,17 @@ curl -X POST http://127.0.0.1:8000/v1/audio/transcriptions \
   -F "file=@audio.wav" \
   -F "model=wetype"
 ```
+
+### Realtime WebSocket API (`WS /v1/realtime`)
+
+Supports both OpenAI Realtime GA (`session.update` with `session.audio.input`) and Beta (`OpenAI-Beta: realtime=v1` / `transcription_session.update`) transcription clients:
+
+- **Endpoint**: `ws://<host>:8000/v1/realtime?intent=transcription&model=qwen` (optional `model`, `language`, `sample_rate`, `format`, `api_key` query params)
+- **Auth** (when `API_KEY` is set): `Authorization: Bearer <API_KEY>`, `Sec-WebSocket-Protocol: realtime, openai-insecure-api-key.<API_KEY>`, or `?api_key=<API_KEY>`
+- **Input audio formats**: `pcm16` / `audio/pcm` (default 24,000 Hz, configurable 8–48 kHz), `g711_ulaw` / `audio/pcmu` (8 kHz), `g711_alaw` / `audio/pcma` (8 kHz)
+- **Client events**: `session.update`, `transcription_session.update`, `input_audio_buffer.append`, `input_audio_buffer.commit`, `input_audio_buffer.clear`
+- **Server events**: `session.created` / `transcription_session.created`, `session.updated` / `transcription_session.updated`, `input_audio_buffer.speech_started` / `speech_stopped` (when `server_vad` is enabled), `input_audio_buffer.committed`, `conversation.item.created`, `conversation.item.input_audio_transcription.delta`, `conversation.item.input_audio_transcription.completed`, `conversation.item.input_audio_transcription.failed`, `input_audio_buffer.cleared`, `error`
+- **Upstream streaming**: Streams audio frames live to whichever backend is selected (`qwen`, `wetype`, `doubao`, `iflytek`, `baidu`, `sogou`) as `input_audio_buffer.append` arrives—using small streaming batches for WeType (120 ms) and Sogou (200 ms) rather than file-upload batch sizes—and forwards live upstream partials as `.delta` events.
 
 ### CLI test tool (`vk-test`)
 

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -32,7 +33,10 @@ std::string hex_encode(const std::vector<uint8_t>& data, bool upper = false);
 std::string base64_encode(const uint8_t* data, size_t len);
 std::string base64_encode(const std::vector<uint8_t>& data);
 std::string base64_encode(std::string_view s);
+std::optional<std::vector<uint8_t>> base64_decode(std::string_view s);
 std::string url_encode(std::string_view s);
+std::string url_decode(std::string_view s);
+std::map<std::string, std::string> parse_query_string(std::string_view query);
 
 std::string to_lower_ascii(std::string_view s);
 std::string to_upper_ascii(std::string_view s);

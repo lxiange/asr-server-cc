@@ -15,6 +15,7 @@
 #include "json.hpp"
 #include "net.hpp"
 #include "qwen.hpp"
+#include "realtime.hpp"
 #include "sogou.hpp"
 #include "util.hpp"
 #include "wetype.hpp"
@@ -74,9 +75,7 @@ static constexpr std::pair<const char*, const char*> kModels[] = {
     {"sogou", "sogou"},
 };
 
-std::string normalize_model(std::string_view raw, std::string_view default_model) {
-    std::string m = to_lower_ascii(trim_ascii(raw));
-    std::string key = m.empty() ? to_lower_ascii(trim_ascii(default_model)) : m;
+std::optional<std::string> match_known_model(std::string_view key) {
     if (key == "wetype" || key == "wetype-voice" || key == "wechat" || key == "wechat-voice" || key == "weixin") {
         return "wetype";
     }
@@ -91,6 +90,16 @@ std::string normalize_model(std::string_view raw, std::string_view default_model
     }
     if (key == "baidu") return "baidu";
     if (key == "sogou") return "sogou";
+    return std::nullopt;
+}
+
+std::string normalize_model(std::string_view raw, std::string_view default_model) {
+    std::string m = to_lower_ascii(trim_ascii(raw));
+    if (!m.empty()) {
+        if (auto known = match_known_model(m)) return *known;
+    }
+    std::string def = to_lower_ascii(trim_ascii(default_model));
+    if (auto known = match_known_model(def)) return *known;
     return "wetype";
 }
 
@@ -150,7 +159,7 @@ http::Response handle_root(const AppState& state) {
         {"service", "voicekey-asr"},
         {"default_model", state.default_model},
         {"models", std::move(models)},
-        {"endpoints", Json::array({"/v1/audio/transcriptions", "/v1/models", "/health"})},
+        {"endpoints", Json::array({"/v1/audio/transcriptions", "/v1/realtime", "/v1/models", "/health"})},
     });
     return http::Response::json(200, j.dump());
 }
@@ -352,6 +361,26 @@ int main() {
         }
         return error_response(404, "Not Found");
     });
+
+    realtime::ServerHooks rt_hooks{
+        state->api_key,
+        state->default_model,
+        [](std::string_view raw, std::string_view fallback) { return normalize_model(raw, fallback); },
+        [state](const std::string& model) -> Engine* {
+            {
+                std::lock_guard<std::mutex> lk(state->used_mu);
+                state->last_used_ms[model] = steady_ms();
+            }
+            return state->engine_for(model);
+        },
+    };
+    server.set_ws_handler(
+        [rt_hooks](const http::Request& req, std::string& proto) {
+            return realtime::check_upgrade(rt_hooks, req, proto);
+        },
+        [rt_hooks](const http::Request& req, http::WsServerConn& conn) {
+            realtime::handle_session(rt_hooks, req, conn);
+        });
 
     try {
         server.listen_and_serve();

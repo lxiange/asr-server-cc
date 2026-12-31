@@ -22,11 +22,14 @@ bool is_fast_mode();
 // Thread-safe frame channel with poll()-compatible wakeup pipe
 class AudioChannel {
 public:
-    explicit AudioChannel(size_t max_queue = 0); // 0 = unbounded
+    explicit AudioChannel(size_t max_queue = 0, bool streaming = false); // 0 = unbounded
     ~AudioChannel();
 
     AudioChannel(const AudioChannel&) = delete;
     AudioChannel& operator=(const AudioChannel&) = delete;
+
+    // True when frames arrive in real time (e.g. /v1/realtime) rather than a pre-buffered file.
+    bool is_streaming() const { return streaming_; }
 
     // Push a frame. Returns false if channel is closed/cancelled.
     bool push(std::vector<int16_t> frame);
@@ -53,6 +56,7 @@ private:
     int wake_pipe_[2] = {-1, -1};
     bool closed_ = false;
     bool cancelled_ = false;
+    bool streaming_ = false;
 
     void signal_wake();
 };
