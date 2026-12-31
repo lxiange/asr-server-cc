@@ -138,6 +138,56 @@ What makes it fast:
 
 The remaining time is mostly server-side recognition after the last audio byte (~0.6-1.2 s).
 
+## TypeWhisper Plugin (macOS)
+
+You can use `voicekey-asr-cc` directly inside [TypeWhisper](https://typewhisper.com) as a native in-process plugin (`VoiceKeyASRPlugin.bundle`)—no separate HTTP server or background daemon needed.
+
+- **Requirements**: macOS 14.0+ (Apple Silicon / `arm64`), TypeWhisper 1.8.0+ (tested on 1.9.2).
+- **Capabilities**: All 6 ASR backends (`wetype`, `qwen`, `doubao`, `iflytek`, `baidu`, `sogou`), switchable **Batch** and **Live Streaming** modes, and background connection keep-warm.
+
+### Install from GitHub Releases
+
+Download and install the latest prebuilt `.bundle` in one command:
+
+```bash
+curl -fsSL https://github.com/lxiange/asr-server-cc/releases/latest/download/VoiceKeyASRPlugin-arm64.zip -o /tmp/VoiceKeyASRPlugin.zip && \
+mkdir -p "$HOME/Library/Application Support/TypeWhisper/Plugins" && \
+rm -rf "$HOME/Library/Application Support/TypeWhisper/Plugins/VoiceKeyASRPlugin.bundle" && \
+ditto -x -k /tmp/VoiceKeyASRPlugin.zip "$HOME/Library/Application Support/TypeWhisper/Plugins/" && \
+xattr -cr "$HOME/Library/Application Support/TypeWhisper/Plugins/VoiceKeyASRPlugin.bundle" && \
+rm -f /tmp/VoiceKeyASRPlugin.zip
+```
+
+> [!NOTE]
+> The prebuilt bundle is ad-hoc signed, so `xattr -cr` is required to clear macOS Gatekeeper quarantine on downloaded files. If you download and unzip manually via the browser, run `xattr -cr /path/to/VoiceKeyASRPlugin.bundle` before installing via **TypeWhisper → Settings → Integrations → Install from File...**.
+
+### Build & Install from Source
+
+Requires TypeWhisper installed at `/Applications/TypeWhisper.app` and Apple Command Line Tools (`xcode-select --install`):
+
+```bash
+make install-plugin
+```
+
+To build without installing (produces `build/VoiceKeyASRPlugin.bundle`):
+
+```bash
+make plugin
+```
+
+### Usage in TypeWhisper
+
+1. **Restart TypeWhisper** after installing the bundle.
+2. Open **Settings → Integrations**, enable **VoiceKey ASR**, and click into its settings:
+   - **Model**: Pick any of the 6 backends (`WeType`, `Qwen`, `Doubao`, `iFlytek`, `Baidu`, `Sogou`). You can also switch models directly from TypeWhisper's model picker.
+   - **Mode**:
+     - **Streaming** *(default)*: Streams microphone audio live while you speak for real-time captions and near-instant finalization.
+     - **Batch**: Uploads audio once after recording stops, with up to 3 automatic retries on transient errors.
+   - **Keep connections warm**: Keeps TLS/WebSocket sessions pre-connected in the background for the selected model to minimize latency (automatically refreshes after macOS sleep/wake).
+3. Select **VoiceKey ASR** as your active transcription engine and dictate as usual.
+
+Device registration files (`wetype.json`, `qwen.json`, etc.) are stored automatically inside TypeWhisper's plugin data directory (`~/Library/Application Support/TypeWhisper/PluginData/com.voicekey.asr/data/`).
+
 ## Docker
 
 Builds a minimal `FROM scratch` image containing only the static `/vk-server` binary and CA certificates (exposed on `0.0.0.0:8234` via `docker-compose.yml`, with all config set inline):
