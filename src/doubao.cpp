@@ -150,54 +150,59 @@ struct DoubaoDevice {
 
     static std::filesystem::path file() { return data_file("doubao.json"); }
 
-    struct Cache {
-        std::mutex mu;
-        std::optional<DoubaoDevice> device;
-    };
+    static void reset();
+    static DoubaoDevice load();
+    static DoubaoDevice register_device();
+};
 
-    static Cache& cache() {
-        static Cache c;
-        return c;
+struct DoubaoDeviceCache {
+    std::mutex mu;
+    std::optional<DoubaoDevice> device;
+};
+
+DoubaoDeviceCache& doubao_device_cache() {
+    static DoubaoDeviceCache c;
+    return c;
+}
+
+void DoubaoDevice::reset() {
+    {
+        auto& c = doubao_device_cache();
+        std::lock_guard<std::mutex> lk(c.mu);
+        c.device.reset();
     }
+    std::error_code ec;
+    std::filesystem::remove(file(), ec);
+}
 
-    static void reset() {
-        {
-            auto& c = cache();
-            std::lock_guard<std::mutex> lk(c.mu);
-            c.device.reset();
-        }
-        std::error_code ec;
-        std::filesystem::remove(file(), ec);
+DoubaoDevice DoubaoDevice::load() {
+    auto& c = doubao_device_cache();
+    {
+        std::lock_guard<std::mutex> lk(c.mu);
+        if (c.device.has_value()) return *c.device;
     }
-
-    static DoubaoDevice load() {
-        auto& c = cache();
-        {
-            std::lock_guard<std::mutex> lk(c.mu);
-            if (c.device.has_value()) return *c.device;
-        }
-        std::optional<DoubaoDevice> loaded;
-        if (auto b = read_file_bytes(file())) {
-            std::string s(reinterpret_cast<const char*>(b->data()), b->size());
-            if (auto j = Json::parse(s)) {
-                auto did = (*j)["did"].as_string();
-                if (did && !did->empty()) {
-                    loaded = DoubaoDevice{*did, Phone::from_json((*j)["phone"])};
-                }
+    std::optional<DoubaoDevice> loaded;
+    if (auto b = read_file_bytes(file())) {
+        std::string s(reinterpret_cast<const char*>(b->data()), b->size());
+        if (auto j = Json::parse(s)) {
+            auto did = (*j)["did"].as_string();
+            if (did && !did->empty()) {
+                loaded = DoubaoDevice{*did, Phone::from_json((*j)["phone"])};
             }
         }
-        if (!loaded) {
-            auto d = register_device();
-            Json j = Json::object({{"did", d.did}, {"phone", d.phone.to_json()}});
-            write_file_string(file(), j.dump());
-            loaded = std::move(d);
-        }
-        std::lock_guard<std::mutex> lk(c.mu);
-        c.device = *loaded;
-        return *loaded;
     }
+    if (!loaded) {
+        auto d = register_device();
+        Json j = Json::object({{"did", d.did}, {"phone", d.phone.to_json()}});
+        write_file_string(file(), j.dump());
+        loaded = std::move(d);
+    }
+    std::lock_guard<std::mutex> lk(c.mu);
+    c.device = *loaded;
+    return *loaded;
+}
 
-    static DoubaoDevice register_device() {
+DoubaoDevice DoubaoDevice::register_device() {
         Phone phone = Phone::random_phone();
         std::string cdid = uuid_v4();
         uint64_t now = now_ms();
@@ -265,9 +270,8 @@ struct DoubaoDevice {
         if (did.empty() || did == "0") {
             throw std::runtime_error("豆包设备注册被拒绝");
         }
-        return DoubaoDevice{did, phone};
-    }
-};
+    return DoubaoDevice{did, phone};
+}
 
 void expect_event(net::WsClient& ws, std::string_view event) {
     while (true) {

@@ -44,7 +44,7 @@ BUILD_DIR := build
 LIBS      := $(BUILD_DIR)/libopus.a $(BUILD_DIR)/libmbedtls.a
 LDFLAGS   := -L$(BUILD_DIR) -lopus -lmbedtls
 
-.PHONY: all clean test debug libs
+.PHONY: all clean test debug libs plugin install-plugin
 
 all: $(BUILD_DIR)/vk-server $(BUILD_DIR)/vk-test
 
@@ -82,6 +82,15 @@ debug: all
 
 test: $(BUILD_DIR)/unit_tests
 	./$(BUILD_DIR)/unit_tests
+
+plugin:
+	bash plugin/build.sh
+
+install-plugin: plugin
+	@mkdir -p "$(HOME)/Library/Application Support/TypeWhisper/Plugins"
+	@rm -rf "$(HOME)/Library/Application Support/TypeWhisper/Plugins/VoiceKeyASRPlugin.bundle"
+	cp -R "$(BUILD_DIR)/VoiceKeyASRPlugin.bundle" "$(HOME)/Library/Application Support/TypeWhisper/Plugins/"
+	@echo "Installed to $(HOME)/Library/Application Support/TypeWhisper/Plugins/VoiceKeyASRPlugin.bundle"
 
 clean:
 	rm -rf $(BUILD_DIR)

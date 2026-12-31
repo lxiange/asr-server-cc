@@ -1,0 +1,4 @@
+module CVoiceKey {
+    header "../../src/vk_capi.h"
+    export *
+}

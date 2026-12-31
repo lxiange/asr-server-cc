@@ -1,0 +1,18 @@
+{
+    "id": "com.voicekey.asr",
+    "name": "VoiceKey ASR",
+    "version": "1.0.0",
+    "minHostVersion": "1.8.0",
+    "sdkCompatibilityVersion": "v1",
+    "minOSVersion": "14.0",
+    "author": "VoiceKey",
+    "description": "In-process speech-to-text plugin powered by voicekey-asr-cc (WeType, Qwen, Doubao, iFlytek, Baidu, Sogou) with Batch and Live Streaming modes.",
+    "category": "transcription",
+    "iconSystemName": "waveform.and.mic",
+    "principalClass": "VoiceKeyASRPlugin",
+    "requiresAPIKey": false,
+    "locality": "cloud",
+    "capabilities": [
+        "live-dictation"
+    ]
+}
