@@ -44,24 +44,29 @@ public:
     bool try_recv(std::vector<int16_t>& out, bool* eof);
 
     // Readable fd that becomes readable whenever a frame is pushed or channel is closed.
-    int wake_fd() const { return wake_pipe_[0]; }
+    // Lazily allocates the wakeup pipe on first call so engines that never poll() pay zero fds/syscalls.
+    int wake_fd() const;
     void drain_wake();
+
+    // Push a batch of frames under a single lock.
+    void push_batch(const std::vector<std::vector<int16_t>>& frames);
 
 private:
     size_t max_queue_ = 0;
     std::condition_variable cv_not_empty_;
     std::condition_variable cv_not_full_;
     std::deque<std::vector<int16_t>> queue_;
-    std::mutex mu_;
-    int wake_pipe_[2] = {-1, -1};
+    mutable std::mutex mu_;
+    mutable int wake_pipe_[2] = {-1, -1};
+    mutable bool wake_signaled_ = false;
     bool closed_ = false;
     bool cancelled_ = false;
     bool streaming_ = false;
 
-    void signal_wake();
+    void signal_wake_locked() const;
 };
 
-// Prepends 200ms silence and paces frames (20ms/frame in realtime mode, immediate in fast mode)
+// Prepends 200ms silence and paces frames (20ms/frame in realtime mode, zero-thread inline in fast/streaming mode)
 class Lead {
 public:
     explicit Lead(std::shared_ptr<AudioChannel> upstream);
@@ -70,15 +75,17 @@ public:
     Lead(const Lead&) = delete;
     Lead& operator=(const Lead&) = delete;
 
-    std::optional<std::vector<int16_t>> recv() { return out_->recv(); }
-    bool try_recv(std::vector<int16_t>& out, bool* eof) { return out_->try_recv(out, eof); }
-    int wake_fd() const { return out_->wake_fd(); }
-    void drain_wake() { out_->drain_wake(); }
+    std::optional<std::vector<int16_t>> recv();
+    bool try_recv(std::vector<int16_t>& out, bool* eof);
+    int wake_fd() const { return fast_ ? upstream_->wake_fd() : out_->wake_fd(); }
+    void drain_wake() { if (fast_) upstream_->drain_wake(); else out_->drain_wake(); }
     void stop();
 
 private:
     std::shared_ptr<AudioChannel> upstream_;
     std::shared_ptr<AudioChannel> out_;
+    size_t lead_rem_ = 0;
+    bool fast_ = false;
     std::atomic<bool> stop_{false};
     std::thread worker_;
 };
@@ -93,10 +100,16 @@ public:
     std::optional<std::vector<int16_t>> flush();
 
 private:
+    static constexpr int kHalf = 8;
+    static constexpr int kTaps = kHalf * 2;
+    static constexpr int kPhases = 128;
+
     uint32_t rate_;
+    double step_ = 1.0;
     double pos_ = 0.0;
     std::vector<float> inbuf_;
     std::vector<int16_t> pending_;
+    std::vector<float> kernel_; // (kPhases + 1) * kTaps precomputed windowed-sinc weights
 };
 
 float level(const std::vector<int16_t>& frame);

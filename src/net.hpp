@@ -147,6 +147,8 @@ private:
     int64_t body_read_ = 0;
     size_t cur_chunk_rem_ = 0;
     std::vector<uint8_t> buf_;
+    size_t buf_pos_ = 0;
+    std::vector<uint8_t> tx_buf_;
     int resp_status_ = 0;
     bool chunked_resp_ = false;
     bool chunk_eof_ = false;
@@ -154,6 +156,7 @@ private:
 
     void read_response_head(int timeout_ms);
     bool fill_buf(int timeout_ms);
+    void compact_buf();
     std::string read_line_crlf(int timeout_ms);
     // True when the full response was consumed and the server allows keep-alive.
     bool reusable() const;
@@ -173,7 +176,7 @@ public:
 
     bool valid() const { return stream_.valid(); }
     int fd() const { return stream_.fd(); }
-    bool has_pending() const { return !rx_buf_.empty() || stream_.has_buffered(); }
+    bool has_pending() const { return rx_pos_ < rx_buf_.size() || stream_.has_buffered(); }
     // Non-blocking check whether a message may be available (buffered or socket readable).
     bool readable(int timeout_ms = 0) const;
     // Liveness check for an idle connection: answers pings, returns false if the peer closed
@@ -195,6 +198,7 @@ private:
     TlsStream stream_;
     std::vector<uint8_t> rx_buf_;
     size_t rx_pos_ = 0;
+    std::vector<uint8_t> tx_buf_;
     bool closed_ = false;
     bool got_upgrade_bytes_ = false;
 

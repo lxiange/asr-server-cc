@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <mutex>
 #include <stdexcept>
 
 namespace vk {
@@ -20,20 +21,17 @@ static constexpr int kTypeNo = 20512;
 static constexpr int kVer = 1258;
 static constexpr const char* kPkg = "com.sogou.sogouinput";
 
-std::vector<uint8_t> wrap_opus(const std::vector<uint8_t>& op) {
-    std::vector<uint8_t> v;
-    v.reserve(8 + op.size());
-    v.push_back('o');
-    v.push_back('p');
-    v.push_back('u');
-    v.push_back('s');
+void append_opus(std::vector<uint8_t>& out, const std::vector<uint8_t>& op) {
+    out.push_back('o');
+    out.push_back('p');
+    out.push_back('u');
+    out.push_back('s');
     uint32_t len = static_cast<uint32_t>(op.size());
-    v.push_back(static_cast<uint8_t>(len & 0xFF));
-    v.push_back(static_cast<uint8_t>((len >> 8) & 0xFF));
-    v.push_back(static_cast<uint8_t>((len >> 16) & 0xFF));
-    v.push_back(static_cast<uint8_t>((len >> 24) & 0xFF));
-    v.insert(v.end(), op.begin(), op.end());
-    return v;
+    out.push_back(static_cast<uint8_t>(len & 0xFF));
+    out.push_back(static_cast<uint8_t>((len >> 8) & 0xFF));
+    out.push_back(static_cast<uint8_t>((len >> 16) & 0xFF));
+    out.push_back(static_cast<uint8_t>((len >> 24) & 0xFF));
+    out.insert(out.end(), op.begin(), op.end());
 }
 
 std::optional<std::string> extract_word(const Json& v) {
@@ -45,18 +43,24 @@ std::optional<std::string> extract_word(const Json& v) {
 }
 
 std::string load_sogou_imei() {
+    static std::mutex mu;
+    static std::string cached;
+    std::lock_guard<std::mutex> lk(mu);
+    if (!cached.empty()) return cached;
+
     auto p = data_file("sogou.json");
     if (auto b = read_file_bytes(p)) {
         std::string s(reinterpret_cast<const char*>(b->data()), b->size());
         if (auto j = Json::parse(s)) {
             if (auto imei = (*j)["imei"].as_string(); imei && !imei->empty()) {
-                return *imei;
+                cached = *imei;
+                return cached;
             }
         }
     }
-    std::string imei = to_upper_ascii(uuid_v4());
-    write_file_string(p, Json::object({{"imei", imei}}).dump());
-    return imei;
+    cached = to_upper_ascii(uuid_v4());
+    write_file_string(p, Json::object({{"imei", cached}}).dump());
+    return cached;
 }
 
 Json post_batch(const std::string& imei, uint64_t start, int64_t seq, const std::vector<uint8_t>& blob) {
@@ -149,9 +153,17 @@ std::string SogouEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Part
             ready.reset();
             seq += 1;
         }
-        auto w = wrap_opus(enc.encode(*frame));
-        batch.insert(batch.end(), w.begin(), w.end());
+        append_opus(batch, enc.encode(*frame));
         n += 1;
+        if (streaming) {
+            // Drain any frames queued during the previous HTTP RTT so live streaming never falls behind.
+            std::vector<int16_t> extra;
+            bool eof = false;
+            while (n < kFastPack && lead.try_recv(extra, &eof)) {
+                append_opus(batch, enc.encode(extra));
+                n += 1;
+            }
+        }
         if (n >= pack) {
             ready = std::move(batch);
             batch.clear();

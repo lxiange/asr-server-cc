@@ -53,6 +53,77 @@ std::vector<uint8_t> aes_dec(const uint8_t key[32], const std::vector<uint8_t>& 
     return crypto::aes256_ecb_decrypt_pkcs7(key, data.data(), data.size());
 }
 
+struct WeTypeIdentityCache {
+    std::mutex mu;
+    bool loaded = false;
+    std::string device;
+    std::string uin;
+};
+
+WeTypeIdentityCache& identity_cache() {
+    static WeTypeIdentityCache c;
+    return c;
+}
+
+bool load_cached_identity(std::string& out_device, std::string& out_uin) {
+    auto& c = identity_cache();
+    std::lock_guard<std::mutex> lk(c.mu);
+    if (!c.loaded) {
+        c.loaded = true;
+        auto file = data_file("wetype.json");
+        if (auto bytes = read_file_bytes(file)) {
+            std::string s(reinterpret_cast<const char*>(bytes->data()), bytes->size());
+            if (auto j = Json::parse(s)) {
+                auto d = (*j)["device"].as_string();
+                auto u = (*j)["uin"].as_string();
+                if (d && u && !d->empty() && !u->empty()) {
+                    c.device = *d;
+                    c.uin = *u;
+                }
+            }
+        }
+    }
+    if (!c.device.empty() && !c.uin.empty()) {
+        out_device = c.device;
+        out_uin = c.uin;
+        return true;
+    }
+    return false;
+}
+
+void save_cached_identity(const std::string& dev, const std::string& uin) {
+    auto& c = identity_cache();
+    {
+        std::lock_guard<std::mutex> lk(c.mu);
+        c.loaded = true;
+        c.device = dev;
+        c.uin = uin;
+    }
+    Json id = Json::object({{"device", dev}, {"uin", uin}});
+    write_file_string(data_file("wetype.json"), id.dump());
+}
+
+size_t wetype_pool_target() {
+    static const size_t n = []() -> size_t {
+        if (const char* v = std::getenv("VK_WETYPE_WARM_POOL"); v && v[0] != '\0') {
+            int parsed = std::atoi(v);
+            return static_cast<size_t>(std::clamp(parsed, 1, 4));
+        }
+        return 2;
+    }();
+    return n;
+}
+
+bool wetype_no_polish() {
+    static const bool flag = []() {
+        const char* v = std::getenv("WETYPE_NO_POLISH");
+        if (!v) return false;
+        auto lo = to_lower_ascii(v);
+        return lo == "1" || lo == "true";
+    }();
+    return flag;
+}
+
 } // namespace
 
 struct WeTypeEngine::Client {
@@ -84,21 +155,8 @@ struct WeTypeEngine::Client {
 
     void handshake() {
         roundtrip("/timestamp", {}, 0, "1", "");
-        auto file = data_file("wetype.json");
         std::string saved_device, saved_uin;
-        bool has_saved = false;
-        if (auto bytes = read_file_bytes(file)) {
-            std::string s(reinterpret_cast<const char*>(bytes->data()), bytes->size());
-            if (auto j = Json::parse(s)) {
-                auto d = (*j)["device"].as_string();
-                auto u = (*j)["uin"].as_string();
-                if (d && u && !d->empty() && !u->empty()) {
-                    saved_device = *d;
-                    saved_uin = *u;
-                    has_saved = true;
-                }
-            }
-        }
+        bool has_saved = load_cached_identity(saved_device, saved_uin);
         if (has_saved) {
             device = saved_device;
             uin = saved_uin;
@@ -111,8 +169,7 @@ struct WeTypeEngine::Client {
             register_device();
         }
         if (!has_saved || saved_device != device || saved_uin != uin) {
-            Json id = Json::object({{"device", device}, {"uin", uin}});
-            write_file_string(file, id.dump());
+            save_cached_identity(device, uin);
         }
         auto body = aes_enc(key32(), nullptr, 0);
         roundtrip("/api_v2", body, kCmdNotify, "1", "");
@@ -337,55 +394,91 @@ WeTypeEngine::~WeTypeEngine() {
 }
 
 std::pair<std::unique_ptr<WeTypeEngine::Client>, bool> WeTypeEngine::take_client() {
-    {
-        std::lock_guard<std::mutex> lk(mu_);
+    while (true) {
+        WarmClient entry;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (pool_.empty()) break;
+            entry = std::move(pool_.back());
+            pool_.pop_back();
+        }
         // idle_check() catches a connection the server already closed, which would otherwise
         // cost a failed round trip (or a 15s timeout) before reconnecting.
-        if (client_ && !client_->dead && client_->ws.idle_check()) {
-            return {std::move(client_), true};
+        if (entry.client && !entry.client->dead && entry.client->ws.idle_check()) {
+            return {std::move(entry.client), true};
         }
-        client_.reset();
     }
     return {Client::open(), false};
 }
 
 void WeTypeEngine::prewarm() {
     using namespace std::chrono;
+    const size_t target = wetype_pool_target();
+    size_t need = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (client_ && !client_->dead) {
-            if (steady_clock::now() - last_used_ < seconds(8)) return;
-            // The server drops a silent connection after ~20s: a WebSocket ping keeps it open.
-            if (client_->ws.idle_check()) {
-                try {
-                    client_->ws.send_ping(5000);
-                    last_used_ = steady_clock::now();
-                    trace("wetype: keepalive ping");
-                    return;
-                } catch (...) {
-                }
+        auto now = steady_clock::now();
+        for (auto it = pool_.begin(); it != pool_.end();) {
+            if (!it->client || it->client->dead) {
+                it = pool_.erase(it);
+                continue;
             }
-            client_.reset();
+            if (now - it->last_used >= seconds(8)) {
+                // The server drops a silent connection after ~20s: a WebSocket ping keeps it open.
+                if (it->client->ws.idle_check()) {
+                    try {
+                        it->client->ws.send_ping(5000);
+                        it->last_used = now;
+                        trace("wetype: keepalive ping");
+                        ++it;
+                        continue;
+                    } catch (...) {
+                    }
+                }
+                it = pool_.erase(it);
+                continue;
+            }
+            ++it;
         }
-        if (active_.load() > 0) return;  // a running request will return its client
+        size_t have = pool_.size() + opening_;
+        if (have >= target) return;
+        need = target - have;
+        opening_ += need;
     }
-    auto c = Client::open();  // ~1s handshake (ECDH + device auth), done outside the lock
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!client_) {
-        client_ = std::move(c);
-        last_used_ = steady_clock::now();
-        trace("wetype: warm client ready");
+
+    auto open_one = [this, target]() {
+        std::unique_ptr<Client> c;
+        try {
+            c = Client::open(); // ~1s handshake (ECDH + device auth), done outside the lock
+        } catch (const std::exception& e) {
+            trace("wetype: warm client open failed: %s", e.what());
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        if (opening_ > 0) --opening_;
+        if (c && !c->dead) {
+            pool_.push_back(WarmClient{std::move(c), steady_clock::now()});
+            while (pool_.size() > target) pool_.pop_front();
+            trace("wetype: warm client ready (pool=%zu/%zu)", pool_.size(), target);
+        }
+    };
+
+    if (need == 1) {
+        open_one();
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve(need);
+        for (size_t i = 0; i < need; ++i) workers.emplace_back(open_one);
+        for (auto& w : workers) w.join();
     }
 }
 
 std::string WeTypeEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, PartialFn partial) {
     const bool streaming = audio_ch->is_streaming();
     audio::Lead lead(std::move(audio_ch));
-    active_.fetch_add(1);
-    std::unique_ptr<std::atomic<int>, void (*)(std::atomic<int>*)> active_guard(
-        &active_, [](std::atomic<int>* a) { a->fetch_sub(1); });
     auto [c, reused] = take_client();
     trace("wetype: client ready (reused=%d)", reused ? 1 : 0);
+    // Top up warm pool in background so concurrent requests don't pay a ~1s cold handshake.
+    prewarm_async();
 
     std::string voice_id = uuid_v4_simple();
     size_t total = 0;
@@ -433,7 +526,7 @@ std::string WeTypeEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Par
     };
 
     size_t packets_per_req = (!streaming && audio::is_fast_mode()) ? 200 : kPacketsPerRequest;
-    Opus enc(Opus::AUDIO, 64000, 9);
+    Opus enc(Opus::AUDIO, 64000, 5);
     std::vector<std::vector<uint8_t>> packets;
     while (auto frame = lead.recv()) {
         packets.push_back(enc.encode(*frame));
@@ -455,21 +548,23 @@ std::string WeTypeEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Par
     trace("wetype: all audio uploaded (seq=%llu, text=%zu bytes, polished=%zu bytes)",
           static_cast<unsigned long long>(seq), text.size(), polished.size());
 
-    const int poll_ms = 250;  // measured: polish is ready ~250-400ms after upload; one poll is optimal
-    const int polls = 8;
-    for (int i = 0; i < polls; ++i) {
-        if (!polished.empty()) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
-        send_pkt(nullptr, 0, true);
-        trace("wetype: polish poll #%d (polished=%zu bytes)", i + 1, polished.size());
+    if (!wetype_no_polish() || text.empty()) {
+        static constexpr int kPollScheduleMs[] = {120, 150, 180, 220, 250, 250, 250, 250};
+        for (size_t i = 0; i < sizeof(kPollScheduleMs) / sizeof(kPollScheduleMs[0]); ++i) {
+            if (!polished.empty()) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(kPollScheduleMs[i]));
+            send_pkt(nullptr, 0, true);
+            trace("wetype: polish poll #%zu (polished=%zu bytes)", i + 1, polished.size());
+        }
     }
 
     std::string final_text = polished.empty() ? std::move(text) : std::move(polished);
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (c && !c->dead) {
-            client_ = std::move(c);
-            last_used_ = std::chrono::steady_clock::now();
+            pool_.push_back(WarmClient{std::move(c), std::chrono::steady_clock::now()});
+            const size_t target = wetype_pool_target();
+            while (pool_.size() > target) pool_.pop_front();
         }
     }
     return final_text;

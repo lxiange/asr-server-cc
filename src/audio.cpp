@@ -64,12 +64,7 @@ bool is_fast_mode() {
 // AudioChannel
 // ============================================================
 AudioChannel::AudioChannel(size_t max_queue, bool streaming)
-    : max_queue_(max_queue), streaming_(streaming) {
-    if (::pipe(wake_pipe_) == 0) {
-        set_nb(wake_pipe_[0]);
-        set_nb(wake_pipe_[1]);
-    }
-}
+    : max_queue_(max_queue), streaming_(streaming) {}
 
 AudioChannel::~AudioChannel() {
     cancel();
@@ -77,19 +72,37 @@ AudioChannel::~AudioChannel() {
     if (wake_pipe_[1] >= 0) ::close(wake_pipe_[1]);
 }
 
-void AudioChannel::signal_wake() {
-    if (wake_pipe_[1] >= 0) {
+void AudioChannel::signal_wake_locked() const {
+    if (wake_pipe_[1] >= 0 && !wake_signaled_) {
         uint8_t b = 1;
         ssize_t r = ::write(wake_pipe_[1], &b, 1);
-        (void)r;
+        if (r > 0 || (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
+            wake_signaled_ = true;
+        }
     }
 }
 
+int AudioChannel::wake_fd() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (wake_pipe_[0] < 0) {
+        if (::pipe(wake_pipe_) == 0) {
+            set_nb(wake_pipe_[0]);
+            set_nb(wake_pipe_[1]);
+            if (!queue_.empty() || closed_) {
+                signal_wake_locked();
+            }
+        }
+    }
+    return wake_pipe_[0];
+}
+
 void AudioChannel::drain_wake() {
+    std::lock_guard<std::mutex> lk(mu_);
     if (wake_pipe_[0] >= 0) {
         uint8_t buf[64];
         while (::read(wake_pipe_[0], buf, sizeof(buf)) > 0) {}
     }
+    wake_signaled_ = false;
 }
 
 bool AudioChannel::push(std::vector<int16_t> frame) {
@@ -101,17 +114,30 @@ bool AudioChannel::push(std::vector<int16_t> frame) {
     }
     if (cancelled_ || closed_) return false;
     queue_.push_back(std::move(frame));
-    signal_wake();
+    signal_wake_locked();
     lk.unlock();
     cv_not_empty_.notify_one();
     return true;
+}
+
+void AudioChannel::push_batch(const std::vector<std::vector<int16_t>>& frames) {
+    if (frames.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (cancelled_ || closed_) return;
+        for (const auto& f : frames) {
+            queue_.push_back(f);
+        }
+        signal_wake_locked();
+    }
+    cv_not_empty_.notify_one();
 }
 
 void AudioChannel::close() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         closed_ = true;
-        signal_wake();
+        signal_wake_locked();
     }
     cv_not_empty_.notify_all();
     cv_not_full_.notify_all();
@@ -122,7 +148,7 @@ void AudioChannel::cancel() {
         std::lock_guard<std::mutex> lk(mu_);
         cancelled_ = true;
         closed_ = true;
-        signal_wake();
+        signal_wake_locked();
     }
     cv_not_empty_.notify_all();
     cv_not_full_.notify_all();
@@ -158,27 +184,25 @@ bool AudioChannel::try_recv(std::vector<int16_t>& out, bool* eof) {
 // ============================================================
 Lead::Lead(std::shared_ptr<AudioChannel> upstream)
     : upstream_(std::move(upstream)),
-      out_(std::make_shared<AudioChannel>((is_fast_mode() || upstream_->is_streaming()) ? 64 : 1,
-                                          upstream_->is_streaming())) {
-    // In streaming mode frames already arrive at real-time pace from the client, so emit
-    // leading silence immediately and forward live frames without adding extra sleep latency.
-    bool fast = is_fast_mode() || upstream_->is_streaming();
-    worker_ = std::thread([this, fast]() {
+      fast_(is_fast_mode() || upstream_->is_streaming()) {
+    if (fast_) {
+        // Zero-thread inline mode: emit LEAD silent frames directly, then read straight from upstream_.
+        lead_rem_ = LEAD;
+        return;
+    }
+    out_ = std::make_shared<AudioChannel>(1, false);
+    worker_ = std::thread([this]() {
         auto next = std::chrono::steady_clock::now();
         auto emit = [&](std::vector<int16_t> frame) -> bool {
-            if (!fast) {
-                auto now = std::chrono::steady_clock::now();
-                if (next > now) {
-                    std::this_thread::sleep_until(next);
-                } else {
-                    next = now;
-                }
+            auto now = std::chrono::steady_clock::now();
+            if (next > now) {
+                std::this_thread::sleep_until(next);
+            } else {
+                next = now;
             }
             if (stop_.load(std::memory_order_relaxed)) return false;
             if (!out_->push(std::move(frame))) return false;
-            if (!fast) {
-                next += std::chrono::milliseconds(20);
-            }
+            next += std::chrono::milliseconds(20);
             return true;
         };
 
@@ -197,6 +221,35 @@ Lead::Lead(std::shared_ptr<AudioChannel> upstream)
     });
 }
 
+std::optional<std::vector<int16_t>> Lead::recv() {
+    if (fast_) {
+        if (stop_.load(std::memory_order_relaxed)) return std::nullopt;
+        if (lead_rem_ > 0) {
+            --lead_rem_;
+            return std::vector<int16_t>(FRAME, 0);
+        }
+        return upstream_->recv();
+    }
+    return out_->recv();
+}
+
+bool Lead::try_recv(std::vector<int16_t>& out, bool* eof) {
+    if (fast_) {
+        if (stop_.load(std::memory_order_relaxed)) {
+            if (eof) *eof = true;
+            return false;
+        }
+        if (lead_rem_ > 0) {
+            --lead_rem_;
+            out.assign(FRAME, 0);
+            if (eof) *eof = false;
+            return true;
+        }
+        return upstream_->try_recv(out, eof);
+    }
+    return out_->try_recv(out, eof);
+}
+
 void Lead::stop() {
     stop_.store(true, std::memory_order_relaxed);
     if (out_) out_->cancel();
@@ -209,11 +262,37 @@ Lead::~Lead() {
 }
 
 // ============================================================
-// Framer (windowed-sinc resampler -> 16kHz int16 320-sample frames)
+// Framer (polyphase windowed-sinc resampler -> 16kHz int16 320-sample frames)
 // ============================================================
-Framer::Framer(uint32_t sample_rate) : rate_(sample_rate) {
+Framer::Framer(uint32_t sample_rate)
+    : rate_(sample_rate), step_(static_cast<double>(sample_rate) / 16000.0) {
     if (rate_ == 0) {
         throw std::runtime_error("无效采样率 0");
+    }
+    if (rate_ != 16000) {
+        constexpr double kPi = 3.14159265358979323846;
+        const double cutoff = (rate_ > 16000) ? (16000.0 / static_cast<double>(rate_)) : 1.0;
+        kernel_.resize(static_cast<size_t>((kPhases + 1) * kTaps));
+        for (int p = 0; p <= kPhases; ++p) {
+            double frac = static_cast<double>(p) / static_cast<double>(kPhases);
+            double wsum = 0.0;
+            double tmp[kTaps];
+            for (int t = 0; t < kTaps; ++t) {
+                int k = t - (kHalf - 1); // -7 .. +8
+                double d = static_cast<double>(k) - frac;
+                double x = d * cutoff;
+                double sinc = (std::abs(x) < 1e-9) ? 1.0 : (std::sin(kPi * x) / (kPi * x));
+                double win = 0.5 * (1.0 + std::cos(kPi * d / static_cast<double>(kHalf)));
+                double w = sinc * win;
+                tmp[t] = w;
+                wsum += w;
+            }
+            float inv = (wsum > 1e-9) ? static_cast<float>(1.0 / wsum) : 0.0f;
+            float* dst = kernel_.data() + static_cast<size_t>(p * kTaps);
+            for (int t = 0; t < kTaps; ++t) {
+                dst[t] = static_cast<float>(tmp[t]) * inv;
+            }
+        }
     }
 }
 
@@ -225,29 +304,55 @@ std::vector<std::vector<int16_t>> Framer::push(const float* mono, size_t count) 
         }
     } else if (count > 0) {
         inbuf_.insert(inbuf_.end(), mono, mono + count);
-        constexpr int kHalf = 8;
-        constexpr double kPi = 3.14159265358979323846;
-        double step = static_cast<double>(rate_) / 16000.0;
-        double cutoff = (rate_ > 16000) ? (16000.0 / static_cast<double>(rate_)) : 1.0;
+        const int in_size = static_cast<int>(inbuf_.size());
+        const double limit = static_cast<double>(in_size - kHalf);
+        if (pos_ < limit) {
+            size_t est_out = static_cast<size_t>((limit - pos_) / step_) + 2;
+            pending_.reserve(pending_.size() + est_out);
+        }
 
-        while (pos_ + kHalf < static_cast<double>(inbuf_.size())) {
+        const float* in_ptr = inbuf_.data();
+        const float* k_ptr = kernel_.data();
+
+        while (pos_ + kHalf < static_cast<double>(in_size)) {
             int center = static_cast<int>(std::floor(pos_));
-            double sum = 0.0;
-            double wsum = 0.0;
-            for (int k = -kHalf + 1; k <= kHalf; ++k) {
-                int idx = center + k;
-                if (idx < 0 || idx >= static_cast<int>(inbuf_.size())) continue;
-                double d = static_cast<double>(idx) - pos_;
-                double x = d * cutoff;
-                double sinc = (std::abs(x) < 1e-9) ? 1.0 : (std::sin(kPi * x) / (kPi * x));
-                double win = 0.5 * (1.0 + std::cos(kPi * d / static_cast<double>(kHalf)));
-                double w = sinc * win;
-                sum += inbuf_[static_cast<size_t>(idx)] * w;
-                wsum += w;
+            double frac = pos_ - static_cast<double>(center);
+            double fp = frac * static_cast<double>(kPhases);
+            int p0 = static_cast<int>(fp);
+            if (p0 >= kPhases) p0 = kPhases - 1;
+            float alpha = static_cast<float>(fp - static_cast<double>(p0));
+            const float* w0 = k_ptr + static_cast<size_t>(p0 * kTaps);
+            const float* w1 = w0 + kTaps;
+
+            float sample = 0.0f;
+            int base = center - (kHalf - 1);
+            if (base >= 0 && base + kTaps <= in_size) {
+                const float* src = in_ptr + base;
+                if (alpha < 1e-6f) {
+                    for (int t = 0; t < kTaps; ++t) {
+                        sample += src[t] * w0[t];
+                    }
+                } else {
+                    float a0 = 1.0f - alpha;
+                    for (int t = 0; t < kTaps; ++t) {
+                        sample += src[t] * (w0[t] * a0 + w1[t] * alpha);
+                    }
+                }
+            } else {
+                float sum = 0.0f;
+                float wsum = 0.0f;
+                float a0 = 1.0f - alpha;
+                for (int t = 0; t < kTaps; ++t) {
+                    int idx = base + t;
+                    if (idx < 0 || idx >= in_size) continue;
+                    float w = w0[t] * a0 + w1[t] * alpha;
+                    sum += in_ptr[idx] * w;
+                    wsum += w;
+                }
+                sample = (wsum > 1e-6f) ? (sum / wsum) : 0.0f;
             }
-            float sample = (wsum > 1e-9) ? static_cast<float>(sum / wsum) : 0.0f;
             pending_.push_back(to_i16(sample));
-            pos_ += step;
+            pos_ += step_;
         }
         int drop = static_cast<int>(std::floor(pos_)) - kHalf;
         if (drop > 0 && static_cast<size_t>(drop) < inbuf_.size()) {
@@ -258,6 +363,7 @@ std::vector<std::vector<int16_t>> Framer::push(const float* mono, size_t count) 
 
     std::vector<std::vector<int16_t>> frames;
     size_t offset = 0;
+    frames.reserve(pending_.size() / FRAME);
     while (pending_.size() - offset >= FRAME) {
         frames.emplace_back(pending_.begin() + static_cast<ptrdiff_t>(offset),
                             pending_.begin() + static_cast<ptrdiff_t>(offset + FRAME));
@@ -362,6 +468,25 @@ std::vector<std::vector<int16_t>> decode_wav_frames(const uint8_t* bytes, size_t
 
     size_t frame_bytes = bytes_per_sample * channels;
     size_t num_frames = data_len / frame_bytes;
+
+    // Fast path: 16kHz mono 16-bit PCM WAV -> slice directly into int16 frames with zero float conversion
+    if (audio_fmt == 1 && channels == 1 && sample_rate == 16000 && bits_per_sample == 16) {
+        std::vector<std::vector<int16_t>> frames;
+        frames.reserve((num_frames + FRAME - 1) / FRAME);
+        size_t pos_s = 0;
+        while (pos_s < num_frames) {
+            size_t take = std::min<size_t>(FRAME, num_frames - pos_s);
+            std::vector<int16_t> f(FRAME, 0);
+            const uint8_t* src = data_ptr + pos_s * 2;
+            for (size_t i = 0; i < take; ++i) {
+                f[i] = static_cast<int16_t>(rd_le16(src + i * 2));
+            }
+            frames.push_back(std::move(f));
+            pos_s += take;
+        }
+        return frames;
+    }
+
     std::vector<float> mono;
     mono.reserve(num_frames);
 
@@ -566,9 +691,7 @@ std::vector<std::vector<int16_t>> decode_audio_to_frames(const uint8_t* bytes, s
 
 std::shared_ptr<AudioChannel> frames_to_channel(const std::vector<std::vector<int16_t>>& frames) {
     auto ch = std::make_shared<AudioChannel>(0);
-    for (const auto& f : frames) {
-        ch->push(f);
-    }
+    ch->push_batch(frames);
     ch->close();
     return ch;
 }

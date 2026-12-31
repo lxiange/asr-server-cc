@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -167,18 +168,20 @@ void send_error(http::WsServerConn& conn, const std::string& type, const std::st
 }
 
 struct ActiveTurn {
+    std::string session_id;
     std::string item_id;
     std::string model;
     std::shared_ptr<audio::AudioChannel> ch;
     std::thread worker;
     std::string emitted_text;
-    std::string final_text;
-    std::string error_msg;
     std::chrono::steady_clock::time_point started;
-    size_t frames_pushed = 0;
+    std::atomic<size_t> frames_pushed{0};
     std::mutex delta_mu;
+    std::mutex state_mu;
+    std::condition_variable state_cv;
+    bool committed = false;
     std::atomic<bool> suppressed{false};
-    bool ok = false;
+    std::atomic<bool> done{false};
 };
 
 } // namespace
@@ -355,7 +358,9 @@ void handle_session(const ServerHooks& hooks,
     audio::Framer framer(cfg.sample_rate);
     std::optional<uint8_t> pcm_carry;
     std::unique_ptr<ActiveTurn> turn;
+    std::vector<std::unique_ptr<ActiveTurn>> pending_turns;
     std::string previous_item_id;
+    std::vector<float> mono_scratch;
 
     // Server VAD state
     std::deque<std::vector<int16_t>> vad_prefix;
@@ -363,9 +368,22 @@ void handle_session(const ServerHooks& hooks,
     int vad_silence_ms = 0;
     int64_t total_audio_ms = 0;
 
+    auto reap_done_turns = [&]() {
+        for (auto it = pending_turns.begin(); it != pending_turns.end();) {
+            if ((*it)->done.load(std::memory_order_acquire)) {
+                if ((*it)->worker.joinable()) (*it)->worker.join();
+                it = pending_turns.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
+
     auto start_turn = [&](const std::vector<std::vector<int16_t>>& initial_frames) {
         if (turn) return;
+        reap_done_turns();
         auto t = std::make_unique<ActiveTurn>();
+        t->session_id = cfg.id;
         t->item_id = next_item_id();
         t->model = cfg.model;
         t->ch = std::make_shared<audio::AudioChannel>(0, /*streaming=*/true);
@@ -373,14 +391,17 @@ void handle_session(const ServerHooks& hooks,
 
         for (const auto& f : initial_frames) {
             t->ch->push(f);
-            t->frames_pushed++;
+            t->frames_pushed.fetch_add(1, std::memory_order_relaxed);
         }
 
         Engine* engine = hooks.resolve_engine(t->model);
         ActiveTurn* raw = t.get();
         t->worker = std::thread([raw, engine, &conn]() {
+            std::string final_text;
+            std::string error_msg;
+            bool ok = false;
             try {
-                std::string text = engine->run(raw->ch, [raw, &conn](const std::string& partial_text) {
+                final_text = engine->run(raw->ch, [raw, &conn](const std::string& partial_text) {
                     if (raw->suppressed.load(std::memory_order_relaxed) || conn.is_closed()) return;
                     std::string delta;
                     {
@@ -396,36 +417,102 @@ void handle_session(const ServerHooks& hooks,
                         }));
                     }
                 });
-                raw->final_text = std::move(text);
-                raw->ok = true;
+                ok = true;
             } catch (const std::exception& e) {
-                raw->error_msg = e.what();
-                raw->ok = false;
+                error_msg = e.what();
+                ok = false;
             }
+
+            // Wait until commit_turn() emits input_audio_buffer.committed + conversation.item.created
+            // (or until cancel/disconnect suppresses this turn) so event order is strictly preserved.
+            {
+                std::unique_lock<std::mutex> lk(raw->state_mu);
+                raw->state_cv.wait(lk, [&]() {
+                    return raw->committed || raw->suppressed.load(std::memory_order_acquire);
+                });
+            }
+
+            if (!raw->suppressed.load(std::memory_order_acquire) && !conn.is_closed()) {
+                auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now() - raw->started)
+                                      .count();
+                double audio_sec = static_cast<double>(raw->frames_pushed.load(std::memory_order_relaxed)) * 0.02;
+
+                if (ok) {
+                    std::string final_delta;
+                    {
+                        std::lock_guard<std::mutex> lk(raw->delta_mu);
+                        if (raw->emitted_text.empty() && !final_text.empty()) {
+                            final_delta = final_text;
+                            raw->emitted_text = final_text;
+                        }
+                    }
+                    if (!final_delta.empty()) {
+                        send_event(conn, Json::object({
+                            {"type", "conversation.item.input_audio_transcription.delta"},
+                            {"item_id", raw->item_id},
+                            {"content_index", int64_t(0)},
+                            {"delta", final_delta},
+                        }));
+                    }
+                    send_event(conn, Json::object({
+                        {"type", "conversation.item.input_audio_transcription.completed"},
+                        {"item_id", raw->item_id},
+                        {"content_index", int64_t(0)},
+                        {"transcript", final_text},
+                    }));
+                    std::string preview = utf8_take_chars(final_text, 40);
+                    std::fprintf(stderr,
+                                 "[OK] realtime id=%s model=%s audio=%.1fs cost=%lldms text=\"%s\"\n",
+                                 raw->session_id.c_str(), raw->model.c_str(), audio_sec,
+                                 (long long)elapsed_ms, preview.c_str());
+                } else {
+                    send_event(conn, Json::object({
+                        {"type", "conversation.item.input_audio_transcription.failed"},
+                        {"item_id", raw->item_id},
+                        {"content_index", int64_t(0)},
+                        {"error", Json::object({
+                            {"type", "server_error"},
+                            {"code", "transcription_failed"},
+                            {"message", error_msg},
+                        })},
+                    }));
+                    std::fprintf(stderr, "[ERR] realtime id=%s model=%s audio=%.1fs cost=%lldms err=%s\n",
+                                 raw->session_id.c_str(), raw->model.c_str(), audio_sec,
+                                 (long long)elapsed_ms, error_msg.c_str());
+                }
+            }
+
+            raw->done.store(true, std::memory_order_release);
         });
         turn = std::move(t);
     };
 
     auto cancel_turn = [&]() {
         if (!turn) return;
-        turn->suppressed.store(true, std::memory_order_relaxed);
+        turn->suppressed.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(turn->state_mu);
+        }
+        turn->state_cv.notify_all();
         turn->ch->cancel();
         if (turn->worker.joinable()) turn->worker.join();
         turn.reset();
     };
 
     auto commit_turn = [&](bool emit_empty_error) {
+        reap_done_turns();
         if (auto tail = framer.flush()) {
             if (!turn) {
                 start_turn({*tail});
             } else {
                 turn->ch->push(std::move(*tail));
-                turn->frames_pushed++;
+                turn->frames_pushed.fetch_add(1, std::memory_order_relaxed);
             }
         }
         pcm_carry.reset();
 
-        if (!turn || turn->frames_pushed == 0) {
+        if (!turn || turn->frames_pushed.load(std::memory_order_relaxed) == 0) {
             cancel_turn();
             if (emit_empty_error) {
                 send_error(conn, "invalid_request_error", "input_audio_buffer_commit_empty",
@@ -435,7 +522,6 @@ void handle_session(const ServerHooks& hooks,
         }
 
         auto committed = std::move(turn);
-        committed->ch->close();
 
         Json prev_id = previous_item_id.empty() ? Json(nullptr) : Json(previous_item_id);
         send_event(conn, Json::object({
@@ -460,56 +546,15 @@ void handle_session(const ServerHooks& hooks,
         }));
         previous_item_id = committed->item_id;
 
-        if (committed->worker.joinable()) committed->worker.join();
-
-        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                              std::chrono::steady_clock::now() - committed->started)
-                              .count();
-        double audio_sec = static_cast<double>(committed->frames_pushed) * 0.02;
-
-        if (committed->ok) {
-            std::string final_delta;
-            {
-                std::lock_guard<std::mutex> lk(committed->delta_mu);
-                if (committed->emitted_text.empty() && !committed->final_text.empty()) {
-                    final_delta = committed->final_text;
-                    committed->emitted_text = committed->final_text;
-                }
-            }
-            if (!final_delta.empty()) {
-                send_event(conn, Json::object({
-                    {"type", "conversation.item.input_audio_transcription.delta"},
-                    {"item_id", committed->item_id},
-                    {"content_index", int64_t(0)},
-                    {"delta", final_delta},
-                }));
-            }
-            send_event(conn, Json::object({
-                {"type", "conversation.item.input_audio_transcription.completed"},
-                {"item_id", committed->item_id},
-                {"content_index", int64_t(0)},
-                {"transcript", committed->final_text},
-            }));
-            std::string preview = utf8_take_chars(committed->final_text, 40);
-            std::fprintf(stderr,
-                         "[OK] realtime id=%s model=%s audio=%.1fs cost=%lldms text=\"%s\"\n",
-                         cfg.id.c_str(), committed->model.c_str(), audio_sec,
-                         (long long)elapsed_ms, preview.c_str());
-        } else {
-            send_event(conn, Json::object({
-                {"type", "conversation.item.input_audio_transcription.failed"},
-                {"item_id", committed->item_id},
-                {"content_index", int64_t(0)},
-                {"error", Json::object({
-                    {"type", "server_error"},
-                    {"code", "transcription_failed"},
-                    {"message", committed->error_msg},
-                })},
-            }));
-            std::fprintf(stderr, "[ERR] realtime id=%s model=%s audio=%.1fs cost=%lldms err=%s\n",
-                         cfg.id.c_str(), committed->model.c_str(), audio_sec,
-                         (long long)elapsed_ms, committed->error_msg.c_str());
+        // Signal end of audio and allow worker to emit .completed/.failed asynchronously,
+        // without blocking the WebSocket read loop for subsequent turns or pings.
+        {
+            std::lock_guard<std::mutex> lk(committed->state_mu);
+            committed->committed = true;
         }
+        committed->state_cv.notify_all();
+        committed->ch->close();
+        pending_turns.push_back(std::move(committed));
     };
 
     auto push_frame = [&](std::vector<int16_t> frame) {
@@ -518,7 +563,7 @@ void handle_session(const ServerHooks& hooks,
                 start_turn({std::move(frame)});
             } else {
                 turn->ch->push(std::move(frame));
-                turn->frames_pushed++;
+                turn->frames_pushed.fetch_add(1, std::memory_order_relaxed);
             }
             total_audio_ms += 20;
             return;
@@ -550,7 +595,7 @@ void handle_session(const ServerHooks& hooks,
         } else {
             if (turn) {
                 turn->ch->push(std::move(frame));
-                turn->frames_pushed++;
+                turn->frames_pushed.fetch_add(1, std::memory_order_relaxed);
             }
             if (voiced) {
                 vad_silence_ms = 0;
@@ -684,7 +729,7 @@ void handle_session(const ServerHooks& hooks,
                            "Invalid base64 audio payload");
                 continue;
             }
-            std::vector<float> mono;
+            mono_scratch.clear();
             if (cfg.encoding == AudioEncoding::Pcm16) {
                 std::vector<uint8_t> aligned;
                 const uint8_t* ptr = raw->data();
@@ -701,22 +746,22 @@ void handle_session(const ServerHooks& hooks,
                     pcm_carry = ptr[len - 1];
                     --len;
                 }
-                mono.reserve(len / 2);
+                mono_scratch.reserve(len / 2);
                 for (size_t i = 0; i + 1 < len; i += 2) {
                     int16_t s = static_cast<int16_t>(
                         static_cast<uint16_t>(ptr[i]) | (static_cast<uint16_t>(ptr[i + 1]) << 8));
-                    mono.push_back(static_cast<float>(s) / 32768.0f);
+                    mono_scratch.push_back(static_cast<float>(s) * (1.0f / 32768.0f));
                 }
             } else if (cfg.encoding == AudioEncoding::G711Ulaw) {
-                mono.reserve(raw->size());
-                for (uint8_t b : *raw) mono.push_back(decode_ulaw(b));
+                mono_scratch.reserve(raw->size());
+                for (uint8_t b : *raw) mono_scratch.push_back(decode_ulaw(b));
             } else {
-                mono.reserve(raw->size());
-                for (uint8_t b : *raw) mono.push_back(decode_alaw(b));
+                mono_scratch.reserve(raw->size());
+                for (uint8_t b : *raw) mono_scratch.push_back(decode_alaw(b));
             }
 
-            if (!mono.empty()) {
-                auto frames = framer.push(mono);
+            if (!mono_scratch.empty()) {
+                auto frames = framer.push(mono_scratch);
                 for (auto& f : frames) {
                     push_frame(std::move(f));
                 }
@@ -743,6 +788,16 @@ void handle_session(const ServerHooks& hooks,
     }
 
     cancel_turn();
+    for (auto& pt : pending_turns) {
+        pt->suppressed.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(pt->state_mu);
+        }
+        pt->state_cv.notify_all();
+        pt->ch->cancel();
+        if (pt->worker.joinable()) pt->worker.join();
+    }
+    pending_turns.clear();
     std::fprintf(stderr, "[INFO] realtime disconnected id=%s\n", cfg.id.c_str());
 }
 

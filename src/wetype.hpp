@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <memory>
 #include <mutex>
 
@@ -19,10 +20,13 @@ public:
 
 private:
     struct Client;
+    struct WarmClient {
+        std::unique_ptr<Client> client;
+        std::chrono::steady_clock::time_point last_used{};
+    };
     std::mutex mu_;
-    std::unique_ptr<Client> client_;
-    std::chrono::steady_clock::time_point last_used_{};
-    std::atomic<int> active_{0};
+    std::deque<WarmClient> pool_;
+    size_t opening_ = 0;
 
     std::pair<std::unique_ptr<Client>, bool> take_client();
 };

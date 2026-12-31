@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <poll.h>
 #include <stdexcept>
 #include <thread>
@@ -149,25 +150,51 @@ struct DoubaoDevice {
 
     static std::filesystem::path file() { return data_file("doubao.json"); }
 
+    struct Cache {
+        std::mutex mu;
+        std::optional<DoubaoDevice> device;
+    };
+
+    static Cache& cache() {
+        static Cache c;
+        return c;
+    }
+
     static void reset() {
+        {
+            auto& c = cache();
+            std::lock_guard<std::mutex> lk(c.mu);
+            c.device.reset();
+        }
         std::error_code ec;
         std::filesystem::remove(file(), ec);
     }
 
     static DoubaoDevice load() {
+        auto& c = cache();
+        {
+            std::lock_guard<std::mutex> lk(c.mu);
+            if (c.device.has_value()) return *c.device;
+        }
+        std::optional<DoubaoDevice> loaded;
         if (auto b = read_file_bytes(file())) {
             std::string s(reinterpret_cast<const char*>(b->data()), b->size());
             if (auto j = Json::parse(s)) {
                 auto did = (*j)["did"].as_string();
                 if (did && !did->empty()) {
-                    return DoubaoDevice{*did, Phone::from_json((*j)["phone"])};
+                    loaded = DoubaoDevice{*did, Phone::from_json((*j)["phone"])};
                 }
             }
         }
-        auto d = register_device();
-        Json j = Json::object({{"did", d.did}, {"phone", d.phone.to_json()}});
-        write_file_string(file(), j.dump());
-        return d;
+        if (!loaded) {
+            auto d = register_device();
+            Json j = Json::object({{"did", d.did}, {"phone", d.phone.to_json()}});
+            write_file_string(file(), j.dump());
+            loaded = std::move(d);
+        }
+        std::lock_guard<std::mutex> lk(c.mu);
+        c.device = *loaded;
+        return *loaded;
     }
 
     static DoubaoDevice register_device() {
@@ -255,7 +282,9 @@ void expect_event(net::WsClient& ws, std::string_view event) {
     }
 }
 
-std::string run_session(std::shared_ptr<audio::AudioChannel> audio_ch, const PartialFn& partial) {
+std::string run_session(std::shared_ptr<audio::AudioChannel> audio_ch,
+                        const PartialFn& partial,
+                        std::vector<std::vector<int16_t>>* recorded_frames = nullptr) {
     audio::Lead lead(std::move(audio_ch));
     auto device = DoubaoDevice::load();
     trace("doubao: device loaded");
@@ -321,15 +350,22 @@ std::string run_session(std::shared_ptr<audio::AudioChannel> audio_ch, const Par
     };
 
     uint64_t index = 0;
+    auto send_frame = [&](const std::vector<int16_t>& frame) {
+        if (recorded_frames && index >= audio::LEAD) {
+            recorded_frames->push_back(frame);
+        }
+        auto pkt = enc.encode(frame);
+        uint64_t kind = (index == 0) ? kFirst : kMiddle;
+        ws.send_binary(make_request("", "TaskRequest", meta(index), pkt, rid, kind), 15000);
+        index += 1;
+    };
+
     try {
         bool eof = false;
         while (!eof && !finished) {
             std::vector<int16_t> frame;
             while (!finished && lead.try_recv(frame, &eof)) {
-                auto pkt = enc.encode(frame);
-                uint64_t kind = (index == 0) ? kFirst : kMiddle;
-                ws.send_binary(make_request("", "TaskRequest", meta(index), pkt, rid, kind), 15000);
-                index += 1;
+                send_frame(frame);
                 while (!finished && ws.has_pending()) {
                     if (auto d = ws.recv_opt(0)) handle_msg(*d);
                     else break;
@@ -339,10 +375,7 @@ std::string run_session(std::shared_ptr<audio::AudioChannel> audio_ch, const Par
 
             lead.drain_wake();
             if (lead.try_recv(frame, &eof)) {
-                auto pkt = enc.encode(frame);
-                uint64_t kind = (index == 0) ? kFirst : kMiddle;
-                ws.send_binary(make_request("", "TaskRequest", meta(index), pkt, rid, kind), 15000);
-                index += 1;
+                send_frame(frame);
                 continue;
             }
             if (eof || finished) break;
@@ -459,70 +492,46 @@ std::string DoubaoEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Par
         DoubaoEngine* e;
         ~Rewarm() { e->prewarm_async(); }  // replace the pooled socket we just used
     } rewarm{this};
-    auto forward = std::make_shared<audio::AudioChannel>(0);
-    std::mutex kept_mu;
+
+    const bool streaming = audio_ch->is_streaming();
     std::vector<std::vector<int16_t>> kept;
-    std::atomic<bool> stop_tee{false};
-    std::thread tee([&]() {
-        while (!stop_tee.load(std::memory_order_relaxed)) {
-            auto f = audio_ch->recv();
-            if (!f.has_value()) break;
-            {
-                std::lock_guard<std::mutex> lk(kept_mu);
-                kept.push_back(*f);
-            }
-            if (!forward->push(std::move(*f))) break;
-        }
-        forward->close();
-    });
-
-    auto cleanup_tee = [&]() {
-        stop_tee.store(true, std::memory_order_relaxed);
-        forward->cancel();
-        audio_ch->cancel();
-        if (tee.joinable()) tee.join();
-    };
-
     try {
-        std::string res = run_session(forward, partial);
-        cleanup_tee();
-        return res;
+        return run_session(audio_ch, partial, &kept);
     } catch (const RejectedError& rej) {
-        cleanup_tee();
         DoubaoDevice::reset();
 
-        std::vector<std::vector<int16_t>> frames;
-        {
-            std::lock_guard<std::mutex> lk(kept_mu);
-            frames = std::move(kept);
-        }
-        auto replay_ch = std::make_shared<audio::AudioChannel>(0);
+        // Drain any remaining frames not yet read from audio_ch and replay with a new device.
+        auto replay_ch = std::make_shared<audio::AudioChannel>(0, streaming);
         std::atomic<bool> stop_replay{false};
         std::thread replay([&]() {
-            for (auto& f : frames) {
+            for (auto& f : kept) {
                 if (stop_replay.load(std::memory_order_relaxed)) break;
                 if (!replay_ch->push(std::move(f))) break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                if (!streaming) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            while (!stop_replay.load(std::memory_order_relaxed)) {
+                auto f = audio_ch->recv();
+                if (!f.has_value()) break;
+                if (!replay_ch->push(std::move(*f))) break;
             }
             replay_ch->close();
         });
 
         try {
-            std::string res = run_session(replay_ch, partial);
+            std::string res = run_session(replay_ch, partial, nullptr);
             stop_replay.store(true, std::memory_order_relaxed);
             replay_ch->cancel();
+            audio_ch->cancel();
             if (replay.joinable()) replay.join();
             return res;
         } catch (const std::exception& e2) {
             stop_replay.store(true, std::memory_order_relaxed);
             replay_ch->cancel();
+            audio_ch->cancel();
             if (replay.joinable()) replay.join();
             DoubaoDevice::reset();
             throw std::runtime_error(std::string(rej.what()) + "；换设备重试：" + e2.what());
         }
-    } catch (...) {
-        cleanup_tee();
-        throw;
     }
 }
 

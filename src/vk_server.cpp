@@ -40,6 +40,8 @@ using namespace vk;
 struct AppState {
     std::string api_key;
     std::string default_model;
+    std::string root_json_cache;
+    std::string models_json_cache;
     std::shared_ptr<WeTypeEngine> wetype;
     std::shared_ptr<QwenEngine> qwen;
     std::shared_ptr<DoubaoEngine> doubao;
@@ -152,33 +154,14 @@ std::string run_engine(AppState& state,
 }
 
 http::Response handle_root(const AppState& state) {
-    Json::Array models;
-    for (const auto& [id, _] : kModels) models.emplace_back(id);
-    Json j = Json::object({
-        {"status", "ok"},
-        {"service", "voicekey-asr"},
-        {"default_model", state.default_model},
-        {"models", std::move(models)},
-        {"endpoints", Json::array({"/v1/audio/transcriptions", "/v1/realtime", "/v1/models", "/health"})},
-    });
-    return http::Response::json(200, j.dump());
+    return http::Response::json(200, state.root_json_cache);
 }
 
 http::Response handle_list_models(const AppState& state, const http::Request& req) {
     if (!check_auth(req, state.api_key)) {
         return error_response(401, "Invalid or missing API key");
     }
-    Json::Array data;
-    for (const auto& [id, owner] : kModels) {
-        data.push_back(Json::object({
-            {"id", id},
-            {"object", "model"},
-            {"created", int64_t(1700000000)},
-            {"owned_by", owner},
-        }));
-    }
-    Json j = Json::object({{"object", "list"}, {"data", std::move(data)}});
-    return http::Response::json(200, j.dump());
+    return http::Response::json(200, state.models_json_cache);
 }
 
 http::Response handle_transcribe(AppState& state, const http::Request& req) {
@@ -192,14 +175,16 @@ http::Response handle_transcribe(AppState& state, const http::Request& req) {
         return error_response(400, "缺少 Content-Type 头");
     }
 
-    std::vector<http::MultipartField> fields;
+    std::vector<http::MultipartFieldView> fields;
     try {
-        fields = http::parse_multipart(*ct, req.body);
+        fields = http::parse_multipart_views(*ct, req.body);
     } catch (const std::exception& e) {
         return error_response(400, std::string("解析 multipart 请求失败: ") + e.what());
     }
 
-    std::optional<std::vector<uint8_t>> audio_bytes;
+    const uint8_t* audio_ptr = nullptr;
+    size_t audio_len = 0;
+    bool has_file = false;
     std::string filename = "audio.wav";
     std::string model_raw;
     std::string language = "zh";
@@ -210,29 +195,29 @@ http::Response handle_transcribe(AppState& state, const http::Request& req) {
             if (f.filename && !f.filename->empty()) {
                 filename = *f.filename;
             }
-            audio_bytes = std::move(f.data);
+            audio_ptr = f.data;
+            audio_len = f.size;
+            has_file = true;
         } else if (f.name == "model") {
-            model_raw.assign(reinterpret_cast<const char*>(f.data.data()), f.data.size());
+            model_raw.assign(reinterpret_cast<const char*>(f.data), f.size);
         } else if (f.name == "language") {
-            std::string t(reinterpret_cast<const char*>(f.data.data()), f.data.size());
-            t = trim_ascii(t);
+            std::string t = trim_ascii(std::string_view(reinterpret_cast<const char*>(f.data), f.size));
             if (!t.empty()) language = std::move(t);
         } else if (f.name == "response_format") {
-            std::string t(reinterpret_cast<const char*>(f.data.data()), f.data.size());
-            t = trim_ascii(t);
+            std::string t = trim_ascii(std::string_view(reinterpret_cast<const char*>(f.data), f.size));
             if (!t.empty()) response_format = std::move(t);
         }
     }
 
-    if (!audio_bytes.has_value()) {
+    if (!has_file) {
         return error_response(400, "缺少 file 字段");
     }
-    size_t size = audio_bytes->size();
+    size_t size = audio_len;
     std::string model = normalize_model(model_raw, state.default_model);
 
     std::vector<std::vector<int16_t>> frames;
     try {
-        frames = audio::decode_audio_to_frames(audio_bytes->data(), audio_bytes->size());
+        frames = audio::decode_audio_to_frames(audio_ptr, audio_len);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[ERR] decode failed file=\"%s\" size=%zu: %s\n",
                      filename.c_str(), size, e.what());
@@ -309,6 +294,30 @@ int main() {
     auto state = std::make_shared<AppState>();
     state->api_key = api_key;
     state->default_model = default_model;
+    {
+        Json::Array models;
+        Json::Array model_objs;
+        for (const auto& [id, owner] : kModels) {
+            models.emplace_back(id);
+            model_objs.push_back(Json::object({
+                {"id", id},
+                {"object", "model"},
+                {"created", int64_t(1700000000)},
+                {"owned_by", owner},
+            }));
+        }
+        state->root_json_cache = Json::object({
+            {"status", "ok"},
+            {"service", "voicekey-asr"},
+            {"default_model", state->default_model},
+            {"models", std::move(models)},
+            {"endpoints", Json::array({"/v1/audio/transcriptions", "/v1/realtime", "/v1/models", "/health"})},
+        }).dump();
+        state->models_json_cache = Json::object({
+            {"object", "list"},
+            {"data", std::move(model_objs)},
+        }).dump();
+    }
     state->wetype = std::make_shared<WeTypeEngine>();
     state->qwen = std::make_shared<QwenEngine>();
     state->doubao = std::make_shared<DoubaoEngine>();

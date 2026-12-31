@@ -145,18 +145,24 @@ void on_frame(BaiduTranscript& t, uint8_t typ, const uint8_t* body, size_t len, 
 }
 
 std::string load_baidu_cuid() {
+    static std::mutex mu;
+    static std::string cached;
+    std::lock_guard<std::mutex> lk(mu);
+    if (!cached.empty()) return cached;
+
     auto p = data_file("baidu.json");
     if (auto b = read_file_bytes(p)) {
         std::string s(reinterpret_cast<const char*>(b->data()), b->size());
         if (auto j = Json::parse(s)) {
             if (auto c = (*j)["cuid"].as_string(); c && !c->empty()) {
-                return *c;
+                cached = *c;
+                return cached;
             }
         }
     }
-    std::string cuid = to_upper_ascii(uuid_v4_simple()) + "|" + to_upper_ascii(rand_lower(9));
-    write_file_string(p, Json::object({{"cuid", cuid}}).dump());
-    return cuid;
+    cached = to_upper_ascii(uuid_v4_simple()) + "|" + to_upper_ascii(rand_lower(9));
+    write_file_string(p, Json::object({{"cuid", cached}}).dump());
+    return cached;
 }
 
 } // namespace
@@ -193,20 +199,28 @@ std::string BaiduEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Part
                 return;
             }
             std::vector<uint8_t> buf;
+            size_t buf_pos = 0;
             while (!down_stop.load(std::memory_order_relaxed)) {
                 auto chunk = ds.read_body_chunk(8000);
                 if (!chunk.has_value() || chunk->empty()) break;
                 buf.insert(buf.end(), chunk->begin(), chunk->end());
-                while (buf.size() >= 4) {
-                    uint32_t n = static_cast<uint32_t>(buf[0]) |
-                                 (static_cast<uint32_t>(buf[1]) << 8) |
-                                 (static_cast<uint32_t>(buf[2]) << 16) |
-                                 (static_cast<uint32_t>(buf[3]) << 24);
-                    if (n == 0 || n > 1000000 || buf.size() < 4 + n) break;
-                    uint8_t typ = buf[4];
-                    std::vector<uint8_t> body(buf.begin() + 5, buf.begin() + 4 + static_cast<ptrdiff_t>(n));
-                    buf.erase(buf.begin(), buf.begin() + 4 + static_cast<ptrdiff_t>(n));
-                    on_frame(transcript, typ, body.data(), body.size(), partial);
+                while (buf.size() - buf_pos >= 4) {
+                    const uint8_t* p = buf.data() + buf_pos;
+                    uint32_t n = static_cast<uint32_t>(p[0]) |
+                                 (static_cast<uint32_t>(p[1]) << 8) |
+                                 (static_cast<uint32_t>(p[2]) << 16) |
+                                 (static_cast<uint32_t>(p[3]) << 24);
+                    if (n == 0 || n > 1000000 || buf.size() - buf_pos < 4 + n) break;
+                    uint8_t typ = p[4];
+                    on_frame(transcript, typ, p + 5, n - 1, partial);
+                    buf_pos += 4 + n;
+                }
+                if (buf_pos >= buf.size()) {
+                    buf.clear();
+                    buf_pos = 0;
+                } else if (buf_pos >= 4096) {
+                    buf.erase(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(buf_pos));
+                    buf_pos = 0;
                 }
                 {
                     std::lock_guard<std::mutex> lk(transcript.mu);
@@ -239,24 +253,22 @@ std::string BaiduEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Part
 
         auto enc = Opus::baidu();
         std::vector<uint8_t> batch;
+        batch.reserve(2048);
         bool first = true;
         size_t n = 0;
         while (auto frame = lead.recv()) {
+            if (first && batch.empty()) {
+                batch.push_back(0x44);
+                batch.push_back(0);
+                batch.push_back(0);
+                batch.push_back(0);
+            }
             auto bd = enc.encode_bd(*frame);
             batch.insert(batch.end(), bd.begin(), bd.end());
             n += 1;
             if (n >= kPack) {
-                std::vector<uint8_t> payload;
-                payload.reserve((first ? 4 : 0) + batch.size());
-                if (first) {
-                    first = false;
-                    payload.push_back(0x44);
-                    payload.push_back(0);
-                    payload.push_back(0);
-                    payload.push_back(0);
-                }
-                payload.insert(payload.end(), batch.begin(), batch.end());
-                auto p = pkt(1, payload);
+                first = false;
+                auto p = pkt(1, batch);
                 up.write_chunk(p.data(), p.size(), 10000);
                 batch.clear();
                 n = 0;
@@ -271,11 +283,21 @@ std::string BaiduEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Part
         up.write_chunk(p9.data(), p9.size(), 10000);
         up.write_chunk(p7.data(), p7.size(), 10000);
         trace("baidu: all audio sent");
-        try {
-            up.finish_chunked_post(12000);
-        } catch (...) {
+        bool already_done = false;
+        {
+            std::lock_guard<std::mutex> lk(transcript.mu);
+            already_done = transcript.done;
         }
-        trace("baidu: /up response received");
+        if (!already_done) {
+            try {
+                up.finish_chunked_post(4000);
+            } catch (...) {
+            }
+            trace("baidu: /up response received");
+        } else {
+            up.close();
+            trace("baidu: /down already done, skipping /up finish wait");
+        }
     } catch (...) {
         down_stop.store(true, std::memory_order_relaxed);
         if (down_thread.joinable()) down_thread.join();

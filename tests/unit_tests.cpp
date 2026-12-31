@@ -152,6 +152,18 @@ void test_crypto() {
     uint32_t crc = crypto::crc32(reinterpret_cast<const uint8_t*>("123456789"), 9);
     check_true(crc == 0xCBF43926u, "crc32_standard");
 
+    // Hash-chained deflate_raw compresses repetitive data well
+    std::string rep;
+    for (int i = 0; i < 40; ++i) rep += "voicekey-asr-server deflate payload 0123456789 ";
+    auto defl = crypto::deflate_raw(reinterpret_cast<const uint8_t*>(rep.data()), rep.size());
+    check_true(!defl.empty() && defl.size() < rep.size() / 4, "deflate_raw_compresses");
+
+    // Fast thread-local PRNG produces distinct non-zero blocks
+    uint8_t r1[16]{}, r2[16]{};
+    fast_random_bytes(r1, sizeof(r1));
+    fast_random_bytes(r2, sizeof(r2));
+    check_true(std::memcmp(r1, r2, sizeof(r1)) != 0, "fast_random_bytes_distinct");
+
     // Snappy roundtrip
     std::string big;
     for (int i = 0; i < 30; ++i) big += "voicekey-asr-server snappy payload ";
@@ -243,8 +255,53 @@ void test_audio_and_multipart() {
     auto frames = audio::decode_wav_frames(wav.data(), wav.size());
     check_true(frames.size() == 5, "wav_16k_frame_count");
     check_true(frames[0].size() == audio::FRAME, "wav_frame_len");
+    // Verify 16kHz fast path preserves exact PCM sample values
+    int16_t expected_s1 = static_cast<int16_t>(10000.0 * std::sin(2.0 * 3.14159265 * 440.0 * 1 / 16000.0));
+    check_true(frames[0][1] == expected_s1, "wav_16k_fastpath_exact");
 
-    // Lead silence padding test (fast mode)
+    // Polyphase resampler accuracy test (24kHz -> 16kHz and 44.1kHz -> 16kHz)
+    {
+        audio::Framer f24(24000);
+        std::vector<float> s24(24000); // 1.0s @ 24kHz, 440Hz sine
+        for (size_t i = 0; i < s24.size(); ++i) {
+            s24[i] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 24000.0f);
+        }
+        auto out24 = f24.push(s24);
+        if (auto tail = f24.flush()) out24.push_back(std::move(*tail));
+        check_true(out24.size() == 50, "framer_24k_frame_count");
+        // Verify mid-stream sample matches 440Hz sine at 16kHz within small tolerance
+        size_t idx = 4000; // 0.25s
+        float got_s = static_cast<float>(out24[idx / audio::FRAME][idx % audio::FRAME]) / 32767.0f;
+        float exp_s = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(idx) / 16000.0f);
+        check_true(std::fabs(got_s - exp_s) < 0.02f, "framer_24k_accuracy");
+
+        audio::Framer f44(44100);
+        std::vector<float> s44(44100);
+        for (size_t i = 0; i < s44.size(); ++i) {
+            s44[i] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 44100.0f);
+        }
+        auto out44 = f44.push(s44);
+        if (auto tail = f44.flush()) out44.push_back(std::move(*tail));
+        check_true(out44.size() == 50, "framer_44k_frame_count");
+        float got44 = static_cast<float>(out44[idx / audio::FRAME][idx % audio::FRAME]) / 32767.0f;
+        check_true(std::fabs(got44 - exp_s) < 0.02f, "framer_44k_accuracy");
+    }
+
+    // AudioChannel lazy wake pipe & push_batch test
+    {
+        auto ch_w = std::make_shared<audio::AudioChannel>();
+        ch_w->push(std::vector<int16_t>(audio::FRAME, 7));
+        int wfd = ch_w->wake_fd();
+        check_true(wfd >= 0, "channel_lazy_wake_fd");
+        ch_w->drain_wake();
+        std::vector<int16_t> out;
+        bool eof = false;
+        check_true(ch_w->try_recv(out, &eof) && out[0] == 7 && !eof, "channel_try_recv");
+        ch_w->close();
+        check_true(!ch_w->try_recv(out, &eof) && eof, "channel_eof");
+    }
+
+    // Lead silence padding test (fast mode: inline zero-thread recv & try_recv)
     audio::set_fast_mode(true);
     auto ch = std::make_shared<audio::AudioChannel>();
     for (int16_t i = 0; i < 5; ++i) {
@@ -258,6 +315,20 @@ void test_audio_and_multipart() {
     }
     check_true(got.size() == 15 && got[0] == 0 && got[9] == 0 && got[10] == 0 && got[14] == 4,
                "lead_pads_10_silence_frames");
+
+    auto ch2 = std::make_shared<audio::AudioChannel>();
+    ch2->push(std::vector<int16_t>(audio::FRAME, 42));
+    ch2->close();
+    audio::Lead lead2(ch2);
+    size_t lead2_count = 0;
+    int16_t lead2_last = 0;
+    std::vector<int16_t> tf;
+    bool teof = false;
+    while (lead2.try_recv(tf, &teof)) {
+        ++lead2_count;
+        lead2_last = tf[0];
+    }
+    check_true(teof && lead2_count == 11 && lead2_last == 42, "lead_try_recv_inline");
 
     // Multipart parser test
     std::string ct = "multipart/form-data; boundary=----TestBoundary";
@@ -278,6 +349,14 @@ void test_audio_and_multipart() {
     check_eq(fields[1].name, "file", "multipart_field1_name");
     check_eq(fields[1].filename.value_or(""), "sample.wav", "multipart_field1_filename");
     check_eq(std::string(fields[1].data.begin(), fields[1].data.end()), "RIFF1234", "multipart_field1_val");
+
+    // Zero-copy multipart views
+    auto views = http::parse_multipart_views(ct, mp_bytes);
+    check_true(views.size() == 2 &&
+               views[1].data >= mp_bytes.data() &&
+               views[1].data < mp_bytes.data() + mp_bytes.size() &&
+               std::string_view(reinterpret_cast<const char*>(views[1].data), views[1].size) == "RIFF1234",
+               "multipart_zero_copy_views");
 
     // URL parser test
     auto u = net::parse_url("wss://wetype.weixin.qq.com/");

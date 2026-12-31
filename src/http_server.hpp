@@ -37,6 +37,17 @@ struct MultipartField {
     std::vector<uint8_t> data;
 };
 
+struct MultipartFieldView {
+    std::string name;
+    std::optional<std::string> filename;
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+};
+
+// Parse RFC 7578 multipart/form-data body without copying field payloads (views reference `body`).
+std::vector<MultipartFieldView> parse_multipart_views(std::string_view content_type,
+                                                      const std::vector<uint8_t>& body);
+
 // Parse RFC 7578 multipart/form-data body. Throws std::runtime_error on invalid payload.
 std::vector<MultipartField> parse_multipart(std::string_view content_type,
                                             const std::vector<uint8_t>& body);
@@ -66,6 +77,7 @@ public:
 
 private:
     std::mutex send_mu_;
+    std::vector<uint8_t> tx_buf_;
     std::vector<uint8_t> rx_buf_;
     size_t rx_pos_ = 0;
     int fd_ = -1;
@@ -97,6 +109,7 @@ private:
     WsHandler ws_handler_;
     int listen_fd_ = -1;
     uint16_t port_;
+    size_t max_conns_ = 128;
 
     void handle_client(int fd);
 };

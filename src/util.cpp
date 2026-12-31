@@ -1,6 +1,8 @@
 #include "util.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <cstdarg>
 #include <chrono>
 #include <cstdio>
@@ -16,6 +18,7 @@ namespace vk {
 namespace {
 std::mutex g_data_dir_mu;
 std::optional<std::filesystem::path> g_data_dir;
+bool g_data_dir_created = false;
 
 bool is_cjk(uint32_t cp) {
     return (cp >= 0x2E80 && cp <= 0x9FFF) ||
@@ -141,35 +144,36 @@ int64_t rem_euclid(int64_t a, int64_t b) {
 void set_data_dir(const std::filesystem::path& dir) {
     std::lock_guard<std::mutex> lk(g_data_dir_mu);
     g_data_dir = dir;
+    g_data_dir_created = false;
 }
 
 std::filesystem::path data_dir() {
-    std::filesystem::path d;
-    {
-        std::lock_guard<std::mutex> lk(g_data_dir_mu);
-        if (g_data_dir.has_value()) {
-            d = *g_data_dir;
-        } else {
-            const char* home = std::getenv("HOME");
-            if (home && home[0] != '\0') {
+    std::lock_guard<std::mutex> lk(g_data_dir_mu);
+    if (!g_data_dir.has_value()) {
+        std::filesystem::path d;
+        const char* home = std::getenv("HOME");
+        if (home && home[0] != '\0') {
 #ifdef __APPLE__
-                d = std::filesystem::path(home) / "Library" / "Application Support" / "VoiceKey";
+            d = std::filesystem::path(home) / "Library" / "Application Support" / "VoiceKey";
 #else
-                const char* xdg = std::getenv("XDG_DATA_HOME");
-                if (xdg && xdg[0] != '\0') {
-                    d = std::filesystem::path(xdg) / "VoiceKey";
-                } else {
-                    d = std::filesystem::path(home) / ".local" / "share" / "VoiceKey";
-                }
-#endif
+            const char* xdg = std::getenv("XDG_DATA_HOME");
+            if (xdg && xdg[0] != '\0') {
+                d = std::filesystem::path(xdg) / "VoiceKey";
             } else {
-                d = std::filesystem::temp_directory_path() / "VoiceKey";
+                d = std::filesystem::path(home) / ".local" / "share" / "VoiceKey";
             }
+#endif
+        } else {
+            d = std::filesystem::temp_directory_path() / "VoiceKey";
         }
+        g_data_dir = std::move(d);
     }
-    std::error_code ec;
-    std::filesystem::create_directories(d, ec);
-    return d;
+    if (!g_data_dir_created) {
+        std::error_code ec;
+        std::filesystem::create_directories(*g_data_dir, ec);
+        g_data_dir_created = true;
+    }
+    return *g_data_dir;
 }
 
 std::filesystem::path data_file(const std::string& name) {
@@ -240,16 +244,63 @@ std::string http_gmt() {
     return std::string(buf);
 }
 
+namespace {
+
+int urandom_fd() {
+    static int fd = []() {
+        return ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    }();
+    return fd;
+}
+
+struct Xoshiro256ss {
+    uint64_t s[4]{};
+    bool seeded = false;
+
+    static inline uint64_t rotl(uint64_t x, int k) {
+        return (x << k) | (x >> (64 - k));
+    }
+
+    void ensure_seeded() {
+        if (seeded) return;
+        random_bytes(reinterpret_cast<uint8_t*>(s), sizeof(s));
+        if ((s[0] | s[1] | s[2] | s[3]) == 0) {
+            s[0] = 0x9e3779b97f4a7c15ULL;
+            s[1] = 0xbf58476d1ce4e5b9ULL;
+            s[2] = 0x94d049bb133111ebULL;
+            s[3] = now_ms() ^ static_cast<uint64_t>(::getpid());
+        }
+        seeded = true;
+    }
+
+    uint64_t next() {
+        ensure_seeded();
+        const uint64_t result = rotl(s[1] * 5, 7) * 9;
+        const uint64_t t = s[1] << 17;
+        s[2] ^= s[0];
+        s[3] ^= s[1];
+        s[1] ^= s[2];
+        s[0] ^= s[3];
+        s[2] ^= t;
+        s[3] = rotl(s[3], 45);
+        return result;
+    }
+};
+
+thread_local Xoshiro256ss tl_rng;
+
+} // namespace
+
 void random_bytes(uint8_t* out, size_t len) {
-    int fd = ::open("/dev/urandom", O_RDONLY);
+    int fd = urandom_fd();
     size_t got = 0;
     if (fd >= 0) {
         while (got < len) {
             ssize_t n = ::read(fd, out + got, len - got);
+            if (n < 0 && errno == EINTR) continue;
             if (n <= 0) break;
             got += static_cast<size_t>(n);
         }
-        ::close(fd);
     }
     if (got < len) {
         uint64_t s = now_ms() ^ reinterpret_cast<uintptr_t>(out) ^ static_cast<uint64_t>(::getpid());
@@ -262,26 +313,43 @@ void random_bytes(uint8_t* out, size_t len) {
     }
 }
 
+void fast_random_bytes(uint8_t* out, size_t len) {
+    size_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t v = tl_rng.next();
+        std::memcpy(out + i, &v, 8);
+        i += 8;
+    }
+    if (i < len) {
+        uint64_t v = tl_rng.next();
+        std::memcpy(out + i, &v, len - i);
+    }
+}
+
 uint64_t random_u64() {
-    uint64_t v = 0;
-    random_bytes(reinterpret_cast<uint8_t*>(&v), sizeof(v));
-    return v;
+    return tl_rng.next();
 }
 
 std::string rand_lower(size_t n) {
-    std::vector<uint8_t> buf(n);
-    random_bytes(buf.data(), n);
+    uint8_t stack_buf[64];
+    std::vector<uint8_t> heap_buf;
+    uint8_t* buf = stack_buf;
+    if (n > sizeof(stack_buf)) {
+        heap_buf.resize(n);
+        buf = heap_buf.data();
+    }
+    fast_random_bytes(buf, n);
     std::string out;
     out.reserve(n);
-    for (uint8_t b : buf) {
-        out.push_back(static_cast<char>('a' + (b % 26)));
+    for (size_t i = 0; i < n; ++i) {
+        out.push_back(static_cast<char>('a' + (buf[i] % 26)));
     }
     return out;
 }
 
 std::string uuid_v4() {
     uint8_t b[16];
-    random_bytes(b, 16);
+    fast_random_bytes(b, 16);
     b[6] = static_cast<uint8_t>((b[6] & 0x0F) | 0x40);
     b[8] = static_cast<uint8_t>((b[8] & 0x3F) | 0x80);
     char buf[37];
@@ -294,7 +362,7 @@ std::string uuid_v4() {
 
 std::string uuid_v4_simple() {
     uint8_t b[16];
-    random_bytes(b, 16);
+    fast_random_bytes(b, 16);
     b[6] = static_cast<uint8_t>((b[6] & 0x0F) | 0x40);
     b[8] = static_cast<uint8_t>((b[8] & 0x3F) | 0x80);
     return hex_encode(b, 16, false);
@@ -353,33 +421,39 @@ std::string base64_encode(std::string_view s) {
 }
 
 std::optional<std::vector<uint8_t>> base64_decode(std::string_view s) {
-    auto val = [](unsigned char c) -> int {
-        if (c >= 'A' && c <= 'Z') return c - 'A';
-        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-        if (c >= '0' && c <= '9') return c - '0' + 52;
-        if (c == '+' || c == '-') return 62;
-        if (c == '/' || c == '_') return 63;
-        return -1;
-    };
+    static constexpr auto kDec = []() {
+        std::array<int8_t, 256> t{};
+        for (auto& x : t) x = -1;
+        for (int c = 'A'; c <= 'Z'; ++c) t[static_cast<size_t>(c)] = static_cast<int8_t>(c - 'A');
+        for (int c = 'a'; c <= 'z'; ++c) t[static_cast<size_t>(c)] = static_cast<int8_t>(c - 'a' + 26);
+        for (int c = '0'; c <= '9'; ++c) t[static_cast<size_t>(c)] = static_cast<int8_t>(c - '0' + 52);
+        t['+'] = 62; t['-'] = 62;
+        t['/'] = 63; t['_'] = 63;
+        t[' '] = -2; t['\t'] = -2; t['\r'] = -2; t['\n'] = -2;
+        t['='] = -3;
+        return t;
+    }();
     std::vector<uint8_t> out;
     out.reserve((s.size() * 3) / 4);
     uint32_t acc = 0;
     int bits = 0;
     bool pad = false;
     for (unsigned char c : s) {
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
-        if (c == '=') {
-            pad = true;
+        int8_t v = kDec[c];
+        if (v >= 0) {
+            if (pad) return std::nullopt;
+            acc = (acc << 6) | static_cast<uint32_t>(v);
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFF));
+            }
+        } else if (v == -2) {
             continue;
-        }
-        if (pad) return std::nullopt;
-        int v = val(c);
-        if (v < 0) return std::nullopt;
-        acc = (acc << 6) | static_cast<uint32_t>(v);
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFF));
+        } else if (v == -3) {
+            pad = true;
+        } else {
+            return std::nullopt;
         }
     }
     return out;

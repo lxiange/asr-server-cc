@@ -34,23 +34,43 @@ void debug_log(const char* tag, const std::vector<uint8_t>& d) {
     }
 }
 
+struct QwenUtdidCache {
+    std::mutex mu;
+    std::string utdid;
+};
+
+QwenUtdidCache& utdid_cache() {
+    static QwenUtdidCache c;
+    return c;
+}
+
 std::string load_qwen_utdid() {
+    auto& c = utdid_cache();
+    std::lock_guard<std::mutex> lk(c.mu);
+    if (!c.utdid.empty()) return c.utdid;
+
     auto file = data_file("qwen.json");
     if (auto b = read_file_bytes(file)) {
         std::string s(reinterpret_cast<const char*>(b->data()), b->size());
         if (auto j = Json::parse(s)) {
             if (auto u = (*j)["utdid"].as_string(); u && !u->empty()) {
-                return *u;
+                c.utdid = *u;
+                return c.utdid;
             }
         }
     }
     std::string hex = to_upper_ascii(uuid_v4_simple());
-    std::string utdid = "VK" + hex.substr(0, 20);
-    write_file_string(file, Json::object({{"utdid", utdid}}).dump());
-    return utdid;
+    c.utdid = "VK" + hex.substr(0, 20);
+    write_file_string(file, Json::object({{"utdid", c.utdid}}).dump());
+    return c.utdid;
 }
 
 void reset_qwen_device() {
+    {
+        auto& c = utdid_cache();
+        std::lock_guard<std::mutex> lk(c.mu);
+        c.utdid.clear();
+    }
     std::error_code ec;
     std::filesystem::remove(data_file("qwen.json"), ec);
 }
@@ -403,7 +423,31 @@ std::string QwenEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Parti
 
     Transcript t{std::move(partial), "", false};
     std::vector<uint8_t> pcm;
-    pcm.reserve(kChunk * 2);
+    pcm.reserve(kChunk * 4);
+    size_t pcm_pos = 0;
+
+    auto append_and_flush_pcm = [&](const std::vector<int16_t>& frame) {
+        size_t old_sz = pcm.size();
+        size_t bytes = frame.size() * 2;
+        pcm.resize(old_sz + bytes);
+        uint8_t* dst = pcm.data() + old_sz;
+        for (size_t i = 0; i < frame.size(); ++i) {
+            uint16_t u = static_cast<uint16_t>(frame[i]);
+            dst[i * 2] = static_cast<uint8_t>(u & 0xFF);
+            dst[i * 2 + 1] = static_cast<uint8_t>((u >> 8) & 0xFF);
+        }
+        while (pcm.size() - pcm_pos >= kChunk) {
+            s->ws.send_binary(s->asr_send(pcm.data() + pcm_pos, kChunk), 15000);
+            pcm_pos += kChunk;
+        }
+        if (pcm_pos >= pcm.size()) {
+            pcm.clear();
+            pcm_pos = 0;
+        } else if (pcm_pos >= kChunk * 2) {
+            pcm.erase(pcm.begin(), pcm.begin() + static_cast<ptrdiff_t>(pcm_pos));
+            pcm_pos = 0;
+        }
+    };
 
     try {
         bool eof = false;
@@ -411,14 +455,7 @@ std::string QwenEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Parti
             // Drain any immediately available audio frames
             std::vector<int16_t> frame;
             while (lead.try_recv(frame, &eof)) {
-                for (int16_t sample : frame) {
-                    pcm.push_back(static_cast<uint8_t>(sample & 0xFF));
-                    pcm.push_back(static_cast<uint8_t>((static_cast<uint16_t>(sample) >> 8) & 0xFF));
-                }
-                while (pcm.size() >= kChunk) {
-                    s->ws.send_binary(s->asr_send(pcm.data(), kChunk), 15000);
-                    pcm.erase(pcm.begin(), pcm.begin() + static_cast<ptrdiff_t>(kChunk));
-                }
+                append_and_flush_pcm(frame);
                 // Check if any WS message arrived without blocking
                 while (s->ws.has_pending()) {
                     if (auto d = s->ws.recv_opt(0)) {
@@ -434,14 +471,7 @@ std::string QwenEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Parti
             lead.drain_wake();
             // Re-check after draining wake pipe to avoid lost wakeup
             if (lead.try_recv(frame, &eof)) {
-                for (int16_t sample : frame) {
-                    pcm.push_back(static_cast<uint8_t>(sample & 0xFF));
-                    pcm.push_back(static_cast<uint8_t>((static_cast<uint16_t>(sample) >> 8) & 0xFF));
-                }
-                while (pcm.size() >= kChunk) {
-                    s->ws.send_binary(s->asr_send(pcm.data(), kChunk), 15000);
-                    pcm.erase(pcm.begin(), pcm.begin() + static_cast<ptrdiff_t>(kChunk));
-                }
+                append_and_flush_pcm(frame);
                 continue;
             }
             if (eof) break;
@@ -457,7 +487,12 @@ std::string QwenEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Parti
             }
         }
 
-        if (!pcm.empty()) {
+        size_t rem_pcm = pcm.size() - pcm_pos;
+        if (rem_pcm > 0) {
+            if (pcm_pos > 0) {
+                pcm.erase(pcm.begin(), pcm.begin() + static_cast<ptrdiff_t>(pcm_pos));
+                pcm_pos = 0;
+            }
             pcm.resize(kChunk, 0);
             s->ws.send_binary(s->asr_send(pcm.data(), pcm.size()), 15000);
         }

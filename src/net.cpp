@@ -26,6 +26,7 @@
 #include <poll.h>
 #include <stdexcept>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 
@@ -572,10 +573,39 @@ std::optional<DnsAnswer> query_tcp(const ResolvedAddr& ns, const std::vector<uin
 }
 
 std::vector<ResolvedAddr> load_nameservers() {
+    struct CachedResolv {
+        std::mutex mu;
+        std::chrono::steady_clock::time_point last_check{};
+        time_t mtime = 0;
+        off_t size = -1;
+        std::vector<ResolvedAddr> servers;
+    };
+    static CachedResolv cache;
+
+    auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lk(cache.mu);
+    if (!cache.servers.empty() && now - cache.last_check < std::chrono::seconds(5)) {
+        return cache.servers;
+    }
+    cache.last_check = now;
+
+    struct stat st{};
+    bool has_file = (::stat("/etc/resolv.conf", &st) == 0);
+    if (!cache.servers.empty() && has_file && st.st_mtime == cache.mtime && st.st_size == cache.size) {
+        return cache.servers;
+    }
+
     std::vector<ResolvedAddr> servers;
-    if (auto bytes = read_file_bytes("/etc/resolv.conf")) {
-        std::string_view sv(reinterpret_cast<const char*>(bytes->data()), bytes->size());
-        servers = parse_resolv_conf(sv);
+    if (has_file) {
+        cache.mtime = st.st_mtime;
+        cache.size = st.st_size;
+        if (auto bytes = read_file_bytes("/etc/resolv.conf")) {
+            std::string_view sv(reinterpret_cast<const char*>(bytes->data()), bytes->size());
+            servers = parse_resolv_conf(sv);
+        }
+    } else {
+        cache.mtime = 0;
+        cache.size = -1;
     }
     for (const char* fb : {"1.1.1.1", "8.8.8.8"}) {
         if (auto a = parse_ip_literal(fb)) {
@@ -589,7 +619,68 @@ std::vector<ResolvedAddr> load_nameservers() {
             if (!dup) servers.push_back(*a);
         }
     }
-    return servers;
+    cache.servers = std::move(servers);
+    return cache.servers;
+}
+
+std::vector<ResolvedAddr> lookup_hosts_cached(const std::string& lower_host) {
+    struct CachedHosts {
+        std::mutex mu;
+        std::chrono::steady_clock::time_point last_check{};
+        time_t mtime = 0;
+        off_t size = -1;
+        bool loaded = false;
+        std::map<std::string, std::vector<ResolvedAddr>> table;
+    };
+    static CachedHosts cache;
+
+    auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lk(cache.mu);
+    if (!cache.loaded || now - cache.last_check >= std::chrono::seconds(5)) {
+        cache.last_check = now;
+        struct stat st{};
+        bool has_file = (::stat("/etc/hosts", &st) == 0);
+        if (!cache.loaded || !has_file || st.st_mtime != cache.mtime || st.st_size != cache.size) {
+            cache.table.clear();
+            cache.loaded = true;
+            if (has_file) {
+                cache.mtime = st.st_mtime;
+                cache.size = st.st_size;
+                if (auto bytes = read_file_bytes("/etc/hosts")) {
+                    std::string_view content(reinterpret_cast<const char*>(bytes->data()), bytes->size());
+                    size_t pos = 0;
+                    while (pos < content.size()) {
+                        auto nl = content.find('\n', pos);
+                        auto line = (nl == std::string_view::npos) ? content.substr(pos) : content.substr(pos, nl - pos);
+                        pos = (nl == std::string_view::npos) ? content.size() : nl + 1;
+                        if (auto hash = line.find('#'); hash != std::string_view::npos) {
+                            line = line.substr(0, hash);
+                        }
+                        std::vector<std::string_view> toks;
+                        size_t i = 0;
+                        while (i < line.size()) {
+                            while (i < line.size() && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r')) ++i;
+                            size_t start = i;
+                            while (i < line.size() && line[i] != ' ' && line[i] != '\t' && line[i] != '\r') ++i;
+                            if (i > start) toks.push_back(line.substr(start, i - start));
+                        }
+                        if (toks.size() < 2) continue;
+                        auto ip = parse_ip_literal(toks[0]);
+                        if (!ip) continue;
+                        for (size_t k = 1; k < toks.size(); ++k) {
+                            cache.table[to_lower_ascii(toks[k])].push_back(*ip);
+                        }
+                    }
+                }
+            } else {
+                cache.mtime = 0;
+                cache.size = -1;
+            }
+        }
+    }
+    auto it = cache.table.find(lower_host);
+    if (it != cache.table.end()) return it->second;
+    return {};
 }
 
 std::optional<DnsAnswer> query_servers(const std::vector<ResolvedAddr>& servers,
@@ -798,10 +889,8 @@ std::vector<ResolvedAddr> resolve(const std::string& host, int timeout_ms) {
 
     std::string key = to_lower_ascii(host);
 
-    if (auto bytes = read_file_bytes("/etc/hosts")) {
-        std::string_view sv(reinterpret_cast<const char*>(bytes->data()), bytes->size());
-        auto found = parse_hosts(sv, key);
-        if (!found.empty()) return found;
+    if (auto found = lookup_hosts_cached(key); !found.empty()) {
+        return found;
     }
     if (key == "localhost") {
         ResolvedAddr v4;
@@ -1298,6 +1387,18 @@ void sweep() {
 // ============================================================
 // HttpStream & http_post
 // ============================================================
+void HttpStream::compact_buf() {
+    if (buf_pos_ > 0) {
+        if (buf_pos_ >= buf_.size()) {
+            buf_.clear();
+            buf_pos_ = 0;
+        } else if (buf_pos_ >= 4096) {
+            buf_.erase(buf_.begin(), buf_.begin() + static_cast<ptrdiff_t>(buf_pos_));
+            buf_pos_ = 0;
+        }
+    }
+}
+
 bool HttpStream::fill_buf(int timeout_ms) {
     uint8_t tmp[8192];
     ssize_t n = stream_.read_some(tmp, sizeof(tmp), timeout_ms);
@@ -1310,17 +1411,22 @@ bool HttpStream::fill_buf(int timeout_ms) {
 
 std::string HttpStream::read_line_crlf(int timeout_ms) {
     int64_t deadline = steady_now_ms() + timeout_ms;
+    size_t scan = buf_pos_;
     while (true) {
-        for (size_t i = 0; i + 1 < buf_.size(); ++i) {
+        for (size_t i = scan; i + 1 < buf_.size(); ++i) {
             if (buf_[i] == '\r' && buf_[i + 1] == '\n') {
-                std::string line(reinterpret_cast<const char*>(buf_.data()), i);
-                buf_.erase(buf_.begin(), buf_.begin() + static_cast<ptrdiff_t>(i + 2));
+                std::string line(reinterpret_cast<const char*>(buf_.data() + buf_pos_), i - buf_pos_);
+                buf_pos_ = i + 2;
+                compact_buf();
                 return line;
             }
         }
+        size_t cur_avail = buf_.size() - buf_pos_;
+        size_t next_scan_rel = cur_avail > 0 ? cur_avail - 1 : 0;
         if (!fill_buf(remaining_ms(deadline))) {
             throw std::runtime_error("HTTP 响应意外断开");
         }
+        scan = buf_pos_ + next_scan_rel;
     }
 }
 
@@ -1366,13 +1472,13 @@ void HttpStream::write_chunk(const uint8_t* data, size_t len, int timeout_ms) {
     if (len == 0) return;
     char hdr[32];
     int n = std::snprintf(hdr, sizeof(hdr), "%zx\r\n", len);
-    std::vector<uint8_t> pkt;
-    pkt.reserve(static_cast<size_t>(n) + len + 2);
-    pkt.insert(pkt.end(), hdr, hdr + n);
-    pkt.insert(pkt.end(), data, data + len);
-    pkt.push_back('\r');
-    pkt.push_back('\n');
-    stream_.write_all(pkt.data(), pkt.size(), timeout_ms);
+    tx_buf_.clear();
+    tx_buf_.reserve(static_cast<size_t>(n) + len + 2);
+    tx_buf_.insert(tx_buf_.end(), hdr, hdr + n);
+    tx_buf_.insert(tx_buf_.end(), data, data + len);
+    tx_buf_.push_back('\r');
+    tx_buf_.push_back('\n');
+    stream_.write_all(tx_buf_.data(), tx_buf_.size(), timeout_ms);
 }
 
 HttpResponse HttpStream::finish_chunked_post(int timeout_ms) {
@@ -1429,42 +1535,47 @@ std::optional<std::vector<uint8_t>> HttpStream::read_body_chunk(int timeout_ms) 
             }
             cur_chunk_rem_ = sz;
         }
-        while (buf_.empty()) {
+        while (buf_pos_ >= buf_.size()) {
             if (!fill_buf(remaining_ms(deadline))) {
                 chunk_eof_ = true;
                 return std::nullopt;
             }
         }
-        size_t take = std::min(cur_chunk_rem_, buf_.size());
-        std::vector<uint8_t> out(buf_.begin(), buf_.begin() + static_cast<ptrdiff_t>(take));
-        buf_.erase(buf_.begin(), buf_.begin() + static_cast<ptrdiff_t>(take));
+        size_t avail = buf_.size() - buf_pos_;
+        size_t take = std::min(cur_chunk_rem_, avail);
+        std::vector<uint8_t> out(buf_.begin() + static_cast<ptrdiff_t>(buf_pos_),
+                                 buf_.begin() + static_cast<ptrdiff_t>(buf_pos_ + take));
+        buf_pos_ += take;
         cur_chunk_rem_ -= take;
         if (cur_chunk_rem_ == 0) {
-            while (buf_.size() < 2) {
+            while (buf_.size() - buf_pos_ < 2) {
                 if (!fill_buf(remaining_ms(deadline))) break;
             }
-            if (buf_.size() >= 2 && buf_[0] == '\r' && buf_[1] == '\n') {
-                buf_.erase(buf_.begin(), buf_.begin() + 2);
+            if (buf_.size() - buf_pos_ >= 2 && buf_[buf_pos_] == '\r' && buf_[buf_pos_ + 1] == '\n') {
+                buf_pos_ += 2;
             }
         }
+        compact_buf();
         return out;
     }
 
     if (content_length_ >= 0 && body_read_ >= content_length_) {
         return std::nullopt;
     }
-    if (buf_.empty()) {
+    if (buf_pos_ >= buf_.size()) {
         if (!fill_buf(remaining_ms(deadline))) {
             return std::nullopt;
         }
     }
-    size_t take = buf_.size();
+    size_t take = buf_.size() - buf_pos_;
     if (content_length_ >= 0) {
         size_t rem = static_cast<size_t>(content_length_ - body_read_);
         take = std::min(take, rem);
     }
-    std::vector<uint8_t> out(buf_.begin(), buf_.begin() + static_cast<ptrdiff_t>(take));
-    buf_.erase(buf_.begin(), buf_.begin() + static_cast<ptrdiff_t>(take));
+    std::vector<uint8_t> out(buf_.begin() + static_cast<ptrdiff_t>(buf_pos_),
+                             buf_.begin() + static_cast<ptrdiff_t>(buf_pos_ + take));
+    buf_pos_ += take;
+    compact_buf();
     body_read_ += static_cast<int64_t>(take);
     return out;
 }
@@ -1474,7 +1585,7 @@ void HttpStream::close() {
 }
 
 bool HttpStream::reusable() const {
-    if (!stream_.valid() || !buf_.empty()) return false;
+    if (!stream_.valid() || buf_pos_ < buf_.size()) return false;
     auto conn = resp_headers_.find("connection");
     if (conn != resp_headers_.end() && to_lower_ascii(conn->second).contains("close")) return false;
     if (chunked_resp_) return chunk_eof_;
@@ -1560,7 +1671,7 @@ void WsClient::upgrade(const ParsedUrl& u, const Headers& headers, int64_t deadl
     auto t_start = steady_now_ms();
 
     uint8_t nonce[16];
-    random_bytes(nonce, 16);
+    fast_random_bytes(nonce, 16);
     std::string ws_key = base64_encode(nonce, 16);
 
     bool default_port = (u.tls && u.port == 443) || (!u.tls && u.port == 80);
@@ -1697,30 +1808,41 @@ bool WsClient::ensure_bytes(size_t need, int64_t deadline_ms) {
 }
 
 void WsClient::send_frame(uint8_t opcode, const uint8_t* data, size_t len, int timeout_ms) {
-    std::vector<uint8_t> frame;
-    frame.reserve(14 + len);
-    frame.push_back(static_cast<uint8_t>(0x80 | (opcode & 0x0F)));
+    tx_buf_.clear();
+    tx_buf_.reserve(14 + len);
+    tx_buf_.push_back(static_cast<uint8_t>(0x80 | (opcode & 0x0F)));
     if (len < 126) {
-        frame.push_back(static_cast<uint8_t>(0x80 | len));
+        tx_buf_.push_back(static_cast<uint8_t>(0x80 | len));
     } else if (len <= 0xFFFF) {
-        frame.push_back(0x80 | 126);
-        frame.push_back(static_cast<uint8_t>((len >> 8) & 0xFF));
-        frame.push_back(static_cast<uint8_t>(len & 0xFF));
+        tx_buf_.push_back(0x80 | 126);
+        tx_buf_.push_back(static_cast<uint8_t>((len >> 8) & 0xFF));
+        tx_buf_.push_back(static_cast<uint8_t>(len & 0xFF));
     } else {
-        frame.push_back(0x80 | 127);
+        tx_buf_.push_back(0x80 | 127);
         for (int i = 7; i >= 0; --i) {
-            frame.push_back(static_cast<uint8_t>((static_cast<uint64_t>(len) >> (8 * i)) & 0xFF));
+            tx_buf_.push_back(static_cast<uint8_t>((static_cast<uint64_t>(len) >> (8 * i)) & 0xFF));
         }
     }
     uint8_t mask[4];
-    random_bytes(mask, 4);
-    frame.insert(frame.end(), mask, mask + 4);
-    size_t base = frame.size();
-    frame.resize(base + len);
-    for (size_t i = 0; i < len; ++i) {
-        frame[base + i] = data[i] ^ mask[i & 3];
+    fast_random_bytes(mask, 4);
+    tx_buf_.insert(tx_buf_.end(), mask, mask + 4);
+    size_t base = tx_buf_.size();
+    tx_buf_.resize(base + len);
+    uint8_t* dst = tx_buf_.data() + base;
+    uint32_t m32 = 0;
+    std::memcpy(&m32, mask, 4);
+    uint64_t m64 = static_cast<uint64_t>(m32) | (static_cast<uint64_t>(m32) << 32);
+    size_t i = 0;
+    for (; i + 8 <= len; i += 8) {
+        uint64_t v = 0;
+        std::memcpy(&v, data + i, 8);
+        v ^= m64;
+        std::memcpy(dst + i, &v, 8);
     }
-    stream_.write_all(frame.data(), frame.size(), timeout_ms);
+    for (; i < len; ++i) {
+        dst[i] = data[i] ^ mask[i & 3];
+    }
+    stream_.write_all(tx_buf_.data(), tx_buf_.size(), timeout_ms);
 }
 
 void WsClient::send_binary(const uint8_t* data, size_t len, int timeout_ms) {
@@ -1799,9 +1921,21 @@ std::optional<std::vector<uint8_t>> WsClient::recv_opt(int timeout_ms) {
 
         std::vector<uint8_t> payload(static_cast<size_t>(plen));
         if (plen > 0) {
-            std::memcpy(payload.data(), rx_buf_.data() + off, static_cast<size_t>(plen));
-            if (masked) {
-                for (size_t i = 0; i < plen; ++i) payload[i] ^= mask[i & 3];
+            const uint8_t* src = rx_buf_.data() + off;
+            if (!masked) {
+                std::memcpy(payload.data(), src, static_cast<size_t>(plen));
+            } else {
+                uint32_t m32 = 0;
+                std::memcpy(&m32, mask, 4);
+                uint64_t m64 = static_cast<uint64_t>(m32) | (static_cast<uint64_t>(m32) << 32);
+                size_t i = 0;
+                for (; i + 8 <= plen; i += 8) {
+                    uint64_t v = 0;
+                    std::memcpy(&v, src + i, 8);
+                    v ^= m64;
+                    std::memcpy(payload.data() + i, &v, 8);
+                }
+                for (; i < plen; ++i) payload[i] = src[i] ^ mask[i & 3];
             }
         }
         rx_pos_ += hdr_len + static_cast<size_t>(plen);

@@ -23,6 +23,7 @@ int64_t now_sec();
 std::string http_gmt();
 
 void random_bytes(uint8_t* out, size_t len);
+void fast_random_bytes(uint8_t* out, size_t len);
 uint64_t random_u64();
 std::string rand_lower(size_t n);
 std::string uuid_v4();

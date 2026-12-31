@@ -34,30 +34,21 @@ std::string auth_url() {
 }
 
 std::string build_frame(int status, const uint8_t* audio_data, size_t len, bool first) {
-    std::string audio_b64 = base64_encode(audio_data, len);
-    Json data = Json::object({
-        {"status", int64_t(status)},
-        {"format", "audio/L16;rate=16000"},
-        {"encoding", "raw"},
-        {"audio", audio_b64},
-    });
+    std::string audio_b64 = len > 0 ? base64_encode(audio_data, len) : std::string();
+    std::string out;
+    out.reserve((first ? 260 : 96) + audio_b64.size());
     if (first) {
-        Json j = Json::object({
-            {"common", Json::object({{"app_id", kAppId}})},
-            {"business", Json::object({
-                {"language", "zh_cn"},
-                {"domain", "iat"},
-                {"accent", "mandarin"},
-                {"vad_eos", int64_t(3000)},
-                {"dwa", "wpgs"},
-                {"nunum", int64_t(1)},
-                {"ptt", int64_t(1)},
-            })},
-            {"data", std::move(data)},
-        });
-        return j.dump();
+        out += R"({"common":{"app_id":")";
+        out += kAppId;
+        out += R"("},"business":{"language":"zh_cn","domain":"iat","accent":"mandarin","vad_eos":3000,"dwa":"wpgs","nunum":1,"ptt":1},"data":{"status":)";
+    } else {
+        out += R"({"data":{"status":)";
     }
-    return Json::object({{"data", std::move(data)}}).dump();
+    out += static_cast<char>('0' + status);
+    out += R"(,"format":"audio/L16;rate=16000","encoding":"raw","audio":")";
+    out += audio_b64;
+    out += R"("}})";
+    return out;
 }
 
 } // namespace
@@ -116,6 +107,8 @@ std::string IflyEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Parti
     std::string text;
     bool first = true;
     std::vector<uint8_t> buf;
+    buf.reserve(kChunk * 4);
+    size_t buf_pos = 0;
     bool last = false;
 
     auto apply = [&](const std::vector<uint8_t>& raw) -> bool {
@@ -136,14 +129,25 @@ std::string IflyEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Parti
     };
 
     while (auto frame_pcm = lead.recv()) {
-        for (int16_t sample : *frame_pcm) {
-            buf.push_back(static_cast<uint8_t>(sample & 0xFF));
-            buf.push_back(static_cast<uint8_t>((static_cast<uint16_t>(sample) >> 8) & 0xFF));
+        size_t old_sz = buf.size();
+        buf.resize(old_sz + frame_pcm->size() * 2);
+        uint8_t* dst = buf.data() + old_sz;
+        for (size_t i = 0; i < frame_pcm->size(); ++i) {
+            uint16_t u = static_cast<uint16_t>((*frame_pcm)[i]);
+            dst[i * 2] = static_cast<uint8_t>(u & 0xFF);
+            dst[i * 2 + 1] = static_cast<uint8_t>((u >> 8) & 0xFF);
         }
-        while (buf.size() >= kChunk) {
-            ws.send_text(build_frame(first ? 0 : 1, buf.data(), kChunk, first), 15000);
-            buf.erase(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(kChunk));
+        while (buf.size() - buf_pos >= kChunk) {
+            ws.send_text(build_frame(first ? 0 : 1, buf.data() + buf_pos, kChunk, first), 15000);
+            buf_pos += kChunk;
             first = false;
+        }
+        if (buf_pos >= buf.size()) {
+            buf.clear();
+            buf_pos = 0;
+        } else if (buf_pos >= kChunk * 2) {
+            buf.erase(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(buf_pos));
+            buf_pos = 0;
         }
         // Drain results that already arrived, without blocking (a 1ms wait per 20ms frame added
         // ~0.4s per request in fast mode).
@@ -154,8 +158,8 @@ std::string IflyEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Parti
         }
     }
 
-    if (!buf.empty()) {
-        ws.send_text(build_frame(first ? 0 : 1, buf.data(), buf.size(), first), 15000);
+    if (buf.size() > buf_pos) {
+        ws.send_text(build_frame(first ? 0 : 1, buf.data() + buf_pos, buf.size() - buf_pos, first), 15000);
         first = false;
     }
     ws.send_text(build_frame(2, nullptr, 0, first), 15000);
