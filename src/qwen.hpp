@@ -14,7 +14,9 @@ public:
     QwenEngine();
     ~QwenEngine() override;
 
-    // Keeps a small pool of fresh, already-attached sessions ready (WS upgrade + attach take ~1.2s).
+    // Keeps a small pool of upgraded (unattached) WebSocket sessions ready.
+    // /channel/attach is sent at run() start because pre-attached sessions degrade
+    // to non-streaming fallback on the server after ~20s of silence.
     void prewarm() override;
     std::string run(std::shared_ptr<audio::AudioChannel> audio, PartialFn partial) override;
 
@@ -30,6 +32,7 @@ private:
     size_t opening_ = 0;
 
     std::unique_ptr<Session> take_warm();
+    static std::unique_ptr<Session> open_ws_session();
     static std::unique_ptr<Session> open_attached_session();
 };
 

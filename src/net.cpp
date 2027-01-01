@@ -1953,8 +1953,16 @@ std::optional<std::vector<uint8_t>> WsClient::recv_opt(int timeout_ms) {
     bool in_fragment = false;
 
     while (true) {
-        if (!ensure_bytes(2, deadline)) {
+        // Respect the caller's timeout_ms when polling for the start of a new message,
+        // but once any bytes of a frame have arrived (or mid-fragment), allow up to 5s
+        // for the rest of the frame/message to arrive across TCP/TLS segments.
+        int64_t wait_deadline = in_fragment ? std::max(deadline, steady_now_ms() + 5000) : deadline;
+        if (!ensure_bytes(1, wait_deadline)) {
             if (!in_fragment) return std::nullopt;
+            throw std::runtime_error("服务器响应超时");
+        }
+        int64_t frame_deadline = std::max(deadline, steady_now_ms() + 5000);
+        if (!ensure_bytes(2, frame_deadline)) {
             throw std::runtime_error("服务器响应超时");
         }
         uint8_t b0 = rx_buf_[rx_pos_];
@@ -1968,7 +1976,7 @@ std::optional<std::vector<uint8_t>> WsClient::recv_opt(int timeout_ms) {
         else if (plen == 127) hdr_len += 8;
         if (masked) hdr_len += 4;
 
-        if (!ensure_bytes(hdr_len, deadline)) {
+        if (!ensure_bytes(hdr_len, frame_deadline)) {
             throw std::runtime_error("服务器响应超时");
         }
         size_t off = rx_pos_ + 2;
@@ -1990,7 +1998,7 @@ std::optional<std::vector<uint8_t>> WsClient::recv_opt(int timeout_ms) {
         if (plen > 32 * 1024 * 1024) {
             throw std::runtime_error("WebSocket 帧过大");
         }
-        if (!ensure_bytes(hdr_len + static_cast<size_t>(plen), deadline)) {
+        if (!ensure_bytes(hdr_len + static_cast<size_t>(plen), frame_deadline)) {
             throw std::runtime_error("服务器响应超时");
         }
 

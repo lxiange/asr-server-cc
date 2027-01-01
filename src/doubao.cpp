@@ -389,7 +389,13 @@ std::string run_session(std::shared_ptr<audio::AudioChannel> audio_ch,
             pfds[1] = {lead.wake_fd(), POLLIN, 0};
             int pr = ::poll(pfds, 2, 50);
             if (pr > 0 && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
-                if (auto d = ws.recv_opt(10)) handle_msg(*d);
+                if (auto d = ws.recv_opt(10)) {
+                    handle_msg(*d);
+                    while (!finished && ws.has_pending()) {
+                        if (auto d2 = ws.recv_opt(0)) handle_msg(*d2);
+                        else break;
+                    }
+                }
             }
         }
 

@@ -308,8 +308,11 @@ QwenEngine::~QwenEngine() {
 namespace {
 // Measured: the qianwen server pings idle WebSockets and closes them ~10s later if no pong comes
 // back (client-initiated pings do not help). The keep-warm loop services every warm session every
-// ~2s via idle_check(), which answers those pings, so each session lasts minutes. Sessions are
-// replaced after 120s anyway (the attach config allows maxStartSilence=180s).
+// ~2s via idle_check(), which answers those pings, so upgraded WebSockets stay alive cleanly.
+// IMPORTANT: we intentionally do NOT send /voice_assistant/channel/attach during prewarm — an
+// attached session left idle for >= ~20s silently degrades on the server to non-streaming fallback
+// (zero interim partials until asr/complete). Sending attach at run() start only costs ~200-300ms
+// (overlapping with initial speech) while keeping live streaming 100% reliable.
 constexpr auto kWarmMaxAge = std::chrono::seconds(150);
 constexpr auto kWarmRefreshAge = std::chrono::seconds(120);
 
@@ -371,7 +374,7 @@ void QwenEngine::prewarm() {
         auto open_one = [this, target, &any_ok]() {
             std::unique_ptr<Session> s;
             try {
-                s = open_attached_session();
+                s = open_ws_session();
             } catch (const std::exception& e) {
                 trace("qwen: warm session open failed: %s", e.what());
             }
@@ -381,7 +384,7 @@ void QwenEngine::prewarm() {
                 any_ok.store(true, std::memory_order_relaxed);
                 warm_.push_back(WarmEntry{std::move(s), std::chrono::steady_clock::now()});
                 while (warm_.size() > target) warm_.pop_front();
-                trace("qwen: warm session ready (pool=%zu/%zu)", warm_.size(), target);
+                trace("qwen: warm ws ready (pool=%zu/%zu)", warm_.size(), target);
             }
         };
 
@@ -399,14 +402,17 @@ void QwenEngine::prewarm() {
     }
 }
 
-std::unique_ptr<QwenEngine::Session> QwenEngine::open_attached_session() {
-    std::unique_ptr<Session> s;
+std::unique_ptr<QwenEngine::Session> QwenEngine::open_ws_session() {
     try {
-        s = Session::open();
+        return Session::open();
     } catch (...) {
         reset_qwen_device();
         throw;
     }
+}
+
+std::unique_ptr<QwenEngine::Session> QwenEngine::open_attached_session() {
+    auto s = open_ws_session();
     s->ensure_attach();
     return s;
 }
@@ -414,11 +420,22 @@ std::unique_ptr<QwenEngine::Session> QwenEngine::open_attached_session() {
 std::string QwenEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, PartialFn partial) {
     audio::Lead lead(std::move(audio_ch));
     // A used socket is never reused: re-attaching on it hangs non-deterministically (measured up
-    // to 8s) and reusing the server's newRoundId yields no text. Use a fresh pre-attached session.
+    // to 8s) and reusing the server's newRoundId yields no text. Take a warm unattached WebSocket
+    // and attach fresh right now so the server's live streaming ASR never hits its ~20s idle fallback.
     auto s = take_warm();
     trace("qwen: session ready (warm=%d)", s ? 1 : 0);
-    prewarm_async();  // start preparing the next session now, so back-to-back requests stay warm
-    if (!s) s = open_attached_session();
+    prewarm_async();  // start preparing the next warm WS now, so back-to-back requests stay warm
+    if (s) {
+        try {
+            s->ensure_attach();
+        } catch (const std::exception& e) {
+            trace("qwen: warm ws attach failed (%s), reopening fresh session", e.what());
+            s->ws.close();
+            s = open_attached_session();
+        }
+    } else {
+        s = open_attached_session();
+    }
     trace("qwen: attached");
 
     Transcript t{std::move(partial), "", false};
@@ -483,6 +500,13 @@ std::string QwenEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Parti
             if (pr > 0 && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
                 if (auto d = s->ws.recv_opt(10)) {
                     s->handle(*d, t);
+                    while (s->ws.has_pending()) {
+                        if (auto d2 = s->ws.recv_opt(0)) {
+                            s->handle(*d2, t);
+                        } else {
+                            break;
+                        }
+                    }
                 }
             }
         }
