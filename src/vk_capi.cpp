@@ -332,10 +332,14 @@ int vk_ping_model_ms(const char* model, int timeout_ms) {
         if (norm == "doubao") {
             return vk::DoubaoEngine::ping_best_host_ms(tmo);
         }
-        const char* host = "wetype.weixin.qq.com";
-        if (norm == "qwen") host = "voice-input.qianwen.com";
-        else if (norm == "iflytek") host = "100ime-iat-api.xfyun.cn";
-        else if (norm == "baidu") host = "vse.baidu.com";
+        if (norm == "qwen") {
+            return vk::QwenEngine::ping_origin_ms(tmo);
+        }
+        if (norm == "wetype") {
+            return vk::WeTypeEngine::ping_origin_ms(tmo);
+        }
+        const char* host = "100ime-iat-api.xfyun.cn";
+        if (norm == "baidu") host = "vse.baidu.com";
         else if (norm == "sogou") host = "ltalk.speech.sogou.com";
         return vk::net::tcp_ping_ms(host, 443, tmo);
     } catch (...) {

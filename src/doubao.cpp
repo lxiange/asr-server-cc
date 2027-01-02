@@ -46,46 +46,20 @@ struct BestHostCache {
     }
 };
 
-std::pair<std::string, int> race_doubao_hosts(int timeout_ms) {
-    constexpr size_t kN = sizeof(kCandidateHosts) / sizeof(kCandidateHosts[0]);
-    int rtts[kN];
-    std::vector<std::thread> workers;
-    workers.reserve(kN);
-    for (size_t i = 0; i < kN; ++i) {
-        rtts[i] = -1;
-        workers.emplace_back([i, timeout_ms, &rtts]() {
-            rtts[i] = net::tcp_ping_ms(kCandidateHosts[i], 443, timeout_ms);
-        });
-    }
-    for (auto& w : workers) w.join();
-
-    int best_rtt = -1;
-    std::string best = kCandidateHosts[0];
-    for (size_t i = 0; i < kN; ++i) {
-        if (rtts[i] >= 0 && (best_rtt < 0 || rtts[i] < best_rtt)) {
-            best_rtt = rtts[i];
-            best = kCandidateHosts[i];
-        }
-    }
-    if (best_rtt >= 0) {
-        auto& c = BestHostCache::instance();
-        std::lock_guard<std::mutex> lk(c.mu);
-        c.host = best;
-        c.expires = std::chrono::steady_clock::now() + kHostCacheTtl;
-        trace("doubao: best host elected -> %s (%dms)", best.c_str(), best_rtt);
-    }
-    return {best, best_rtt};
+bool has_fresh_doubao_host() {
+    auto& c = BestHostCache::instance();
+    std::lock_guard<std::mutex> lk(c.mu);
+    if (c.host.empty() || std::chrono::steady_clock::now() >= c.expires) return false;
+    return net::has_fastest_ip(c.host, 443);
 }
 
 std::string resolve_doubao_host() {
     auto& c = BestHostCache::instance();
-    {
-        std::lock_guard<std::mutex> lk(c.mu);
-        if (!c.host.empty() && std::chrono::steady_clock::now() < c.expires) {
-            return c.host;
-        }
+    std::lock_guard<std::mutex> lk(c.mu);
+    if (!c.host.empty() && std::chrono::steady_clock::now() < c.expires) {
+        return c.host;
     }
-    return race_doubao_hosts(2000).first;
+    return kCandidateHosts[0];
 }
 
 size_t doubao_pool_target() {
@@ -360,33 +334,73 @@ void expect_event(net::WsClient& ws, std::string_view event) {
     }
 }
 
+std::pair<std::unique_ptr<net::WsClient>, int> race_doubao_origin(const DoubaoDevice& device,
+                                                                  int timeout_ms = 4500) {
+    net::Headers hdrs = {
+        {"User-Agent", device.phone.ua()},
+        {"proto-version", "v2"},
+        {"x-custom-keepalive", "true"},
+    };
+    std::vector<net::WsProbeTarget> targets;
+    targets.reserve(sizeof(kCandidateHosts) / sizeof(kCandidateHosts[0]));
+    for (const char* h : kCandidateHosts) {
+        net::WsProbeTarget t;
+        t.url = std::string("wss://") + h + kWsPath + "?aid=401734&device_id=" + device.did;
+        t.headers = hdrs;
+        if (std::string_view(h) == "audio.doubao.com") {
+            // Ensure ByteDance's CN-direct GTM entry is raced alongside global CDN edges
+            // so WS Ping/Pong picks whichever path actually reaches the ASR origin fastest.
+            t.extra_dns_hosts = {"audio.doubao.com.gtm.byte008.com"};
+        }
+        targets.push_back(std::move(t));
+    }
+    if (auto win = net::race_ws_origin(targets, timeout_ms, 6)) {
+        auto& c = BestHostCache::instance();
+        std::lock_guard<std::mutex> lk(c.mu);
+        c.host = win->host;
+        c.expires = std::chrono::steady_clock::now() + kHostCacheTtl;
+        trace("doubao: best host elected by WS pong -> %s (%s, %dms)",
+              win->host.c_str(), net::dns::format_addr(win->addr).c_str(), win->ping_rtt_ms);
+        return {std::make_unique<net::WsClient>(std::move(win->ws)), win->ping_rtt_ms};
+    }
+    return {nullptr, -1};
+}
+
 std::unique_ptr<net::WsClient> open_doubao_ws(const DoubaoDevice& device) {
     std::string primary = resolve_doubao_host();
-    std::vector<std::string> order;
-    order.push_back(primary);
-    for (const char* h : kCandidateHosts) {
-        if (primary != h) order.emplace_back(h);
+    net::Headers hdrs = {
+        {"User-Agent", device.phone.ua()},
+        {"proto-version", "v2"},
+        {"x-custom-keepalive", "true"},
+    };
+    try {
+        std::string url = "wss://" + primary + kWsPath + "?aid=401734&device_id=" + device.did;
+        auto ws = net::WsClient::connect(url, hdrs, 5000);
+        return std::make_unique<net::WsClient>(std::move(ws));
+    } catch (const std::exception& e) {
+        trace("doubao: ws connect to %s failed (%s), re-racing origin by WS pong",
+              primary.c_str(), e.what());
     }
 
+    // Re-race all candidate hosts by real WS Ping/Pong so failover never locks onto
+    // a low-TCP-SYN / high-origin-RTT CDN edge (e.g. US East backhauling to Beijing).
+    if (auto [ws, rtt] = race_doubao_origin(device, 4500); ws) {
+        (void)rtt;
+        return std::move(ws);
+    }
+
+    // Emergency sequential fallback without locking an unverified host into BestHostCache.
     std::exception_ptr last_exc;
-    for (const auto& host : order) {
+    for (const char* h : kCandidateHosts) {
+        if (primary == h) continue;
         try {
-            std::string url = "wss://" + host + kWsPath + "?aid=401734&device_id=" + device.did;
-            auto ws = net::WsClient::connect(
-                url,
-                {{"User-Agent", device.phone.ua()}, {"proto-version", "v2"}, {"x-custom-keepalive", "true"}},
-                5000);
-            if (host != primary) {
-                auto& c = BestHostCache::instance();
-                std::lock_guard<std::mutex> lk(c.mu);
-                c.host = host;
-                c.expires = std::chrono::steady_clock::now() + kHostCacheTtl;
-                trace("doubao: failed over to host %s", host.c_str());
-            }
+            std::string url = std::string("wss://") + h + kWsPath + "?aid=401734&device_id=" + device.did;
+            auto ws = net::WsClient::connect(url, hdrs, 5000);
+            trace("doubao: emergency fallback connected to %s", h);
             return std::make_unique<net::WsClient>(std::move(ws));
         } catch (...) {
             last_exc = std::current_exception();
-            trace("doubao: ws connect to %s failed, trying fallback host", host.c_str());
+            trace("doubao: ws connect to %s failed, trying next host", h);
         }
     }
     if (last_exc) std::rethrow_exception(last_exc);
@@ -580,7 +594,19 @@ DoubaoEngine::~DoubaoEngine() {
 }
 
 int DoubaoEngine::ping_best_host_ms(int timeout_ms) {
-    return race_doubao_hosts(timeout_ms > 0 ? timeout_ms : 3000).second;
+    try {
+        auto device = DoubaoDevice::load();
+        int tmo = timeout_ms > 0 ? std::max(timeout_ms, 3000) : 4500;
+        auto [ws, rtt] = race_doubao_origin(device, tmo);
+        if (ws) {
+            if (rtt <= 0) rtt = ws->ping_rtt_ms(2000);
+            ws->close();
+            return rtt;
+        }
+        return -1;
+    } catch (...) {
+        return -1;
+    }
 }
 
 void DoubaoEngine::reset_best_host() {
@@ -647,6 +673,26 @@ void DoubaoEngine::prewarm() {
         need = target - have;
         opening_ += need;
     }
+
+    if (need >= 1 && !has_fresh_doubao_host()) {
+        std::unique_ptr<net::WsClient> raced_ws;
+        try {
+            raced_ws = race_doubao_origin(device).first;
+        } catch (const std::exception& e) {
+            trace("doubao: ws origin race failed: %s", e.what());
+        }
+        if (raced_ws) {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (opening_ > 0) --opening_;
+            auto now = std::chrono::steady_clock::now();
+            warm_.push_back(WarmWs{std::move(raced_ws), device.did, now, now});
+            while (warm_.size() > target) warm_.pop_front();
+            trace("doubao: warm ws ready from origin race (pool=%zu/%zu)", warm_.size(), target);
+            --need;
+        }
+    }
+
+    if (need == 0) return;
 
     auto open_one = [this, device, target]() {
         std::unique_ptr<net::WsClient> ws;

@@ -247,7 +247,7 @@ struct FastestIpCache {
         }
     }
 
-    void clear() {
+    [[maybe_unused]] void clear() {
         std::lock_guard<std::mutex> lk(mu);
         entries.clear();
     }
@@ -549,7 +549,9 @@ int tcp_ping_ms(const std::string& host, uint16_t port, int timeout_ms) {
                                   &winner, &rtt_ms, &last_err);
         if (fd >= 0) {
             ::close(fd);
-            FastestIpCache::instance().put(host, port, winner);
+            if (!FastestIpCache::instance().get(host, port).has_value()) {
+                FastestIpCache::instance().put(host, port, winner);
+            }
             trace("net: tcp ping %s:%u won by %s (%dms)",
                   host.c_str(), port, format_resolved_addr(winner).c_str(), rtt_ms);
             return rtt_ms;
@@ -558,6 +560,10 @@ int tcp_ping_ms(const std::string& host, uint16_t port, int timeout_ms) {
     } catch (...) {
         return -1;
     }
+}
+
+bool has_fastest_ip(const std::string& host, uint16_t port) {
+    return FastestIpCache::instance().get(host, port).has_value();
 }
 
 namespace {
@@ -1220,6 +1226,14 @@ void append_unique_addrs(std::vector<ResolvedAddr>& dst, const std::vector<Resol
     }
 }
 
+std::string format_addr(const ResolvedAddr& addr) {
+    return format_resolved_addr(addr);
+}
+
+std::optional<ResolvedAddr> parse_ip(std::string_view s) {
+    return parse_ip_literal(s);
+}
+
 void clear_cache() {
     {
         auto& cache = DnsCache::instance();
@@ -1523,9 +1537,7 @@ bool TlsStream::wait_io(bool want_write, int timeout_ms) {
     }
 }
 
-TlsStream TlsStream::connect(const std::string& host, uint16_t port, bool use_tls, int timeout_ms) {
-    int64_t deadline = steady_now_ms() + timeout_ms;
-    int fd = tcp_connect_timeout(host, port, timeout_ms);
+TlsStream TlsStream::connect_fd(int fd, const std::string& host, bool use_tls, int64_t deadline) {
     TlsStream s;
     s.fd_ = fd;
     s.host_ = host;
@@ -1574,6 +1586,30 @@ TlsStream TlsStream::connect(const std::string& host, uint16_t port, bool use_tl
     trace("tls: handshake %s took %.1fms", host.c_str(),
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_hs).count());
     return s;
+}
+
+TlsStream TlsStream::connect(const std::string& host, uint16_t port, bool use_tls, int timeout_ms) {
+    int64_t deadline = steady_now_ms() + timeout_ms;
+    int fd = tcp_connect_timeout(host, port, timeout_ms);
+    return connect_fd(fd, host, use_tls, deadline);
+}
+
+TlsStream TlsStream::connect_addr(const std::string& host,
+                                  const dns::ResolvedAddr& addr,
+                                  uint16_t port,
+                                  bool use_tls,
+                                  int timeout_ms) {
+    int64_t deadline = steady_now_ms() + timeout_ms;
+    int last_err = ETIMEDOUT;
+    int rtt_ms = 0;
+    int fd = tcp_race_connect({addr}, port, timeout_ms, nullptr, &rtt_ms, &last_err);
+    if (fd < 0) {
+        if (last_err == ETIMEDOUT) {
+            throw std::runtime_error("连接服务器超时");
+        }
+        throw std::runtime_error("连接服务器失败：" + std::string(std::strerror(last_err)));
+    }
+    return connect_fd(fd, host, use_tls, deadline);
 }
 
 ssize_t TlsStream::read_some(uint8_t* buf, size_t len, int timeout_ms) {
@@ -1794,6 +1830,16 @@ void sweep() {
         auto host = key.substr(0, key.find(':'));
         auto limit = std::chrono::milliseconds(max_idle_ms(host));
         while (!q.empty() && now - q.front().since >= limit) q.pop_front();
+    }
+}
+
+void invalidate_host(const std::string& host) {
+    std::string prefix = to_lower_ascii(host) + ":";
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    for (auto it = st.idle.begin(); it != st.idle.end();) {
+        if (to_lower_ascii(it->first).starts_with(prefix)) it = st.idle.erase(it);
+        else ++it;
     }
 }
 
@@ -2080,6 +2126,18 @@ WsClient WsClient::connect(std::string_view url, const Headers& headers, int tim
     }
 }
 
+WsClient WsClient::connect_addr(std::string_view url,
+                                const dns::ResolvedAddr& addr,
+                                const Headers& headers,
+                                int timeout_ms) {
+    auto u = parse_url(url);
+    int64_t deadline = steady_now_ms() + timeout_ms;
+    WsClient ws;
+    ws.stream_ = TlsStream::connect_addr(u.host, addr, u.port, u.tls, remaining_ms(deadline));
+    ws.upgrade(u, headers, deadline);
+    return ws;
+}
+
 void WsClient::upgrade(const ParsedUrl& u, const Headers& headers, int64_t deadline) {
     WsClient& ws = *this;
     int timeout_ms = remaining_ms(deadline);
@@ -2276,6 +2334,81 @@ void WsClient::send_ping(int timeout_ms) {
     send_frame(0x09, nullptr, 0, timeout_ms);
 }
 
+int WsClient::ping_rtt_ms(int timeout_ms) {
+    if (closed_ || !stream_.valid()) return -1;
+    try {
+        uint8_t nonce[8];
+        fast_random_bytes(nonce, sizeof(nonce));
+        auto t0 = std::chrono::steady_clock::now();
+        int64_t deadline = steady_now_ms() + std::max(timeout_ms, 1);
+        send_frame(0x09, nonce, sizeof(nonce), remaining_ms(deadline));
+
+        while (true) {
+            if (!ensure_bytes(2, deadline)) return -1;
+            uint8_t b0 = rx_buf_[rx_pos_];
+            uint8_t b1 = rx_buf_[rx_pos_ + 1];
+            uint8_t opcode = b0 & 0x0F;
+            bool masked = (b1 & 0x80) != 0;
+            uint64_t plen = b1 & 0x7F;
+            size_t hdr_len = 2;
+            if (plen == 126) hdr_len += 2;
+            else if (plen == 127) hdr_len += 8;
+            if (masked) hdr_len += 4;
+
+            if (!ensure_bytes(hdr_len, deadline)) return -1;
+            size_t off = rx_pos_ + 2;
+            if (plen == 126) {
+                plen = (static_cast<uint64_t>(rx_buf_[off]) << 8) | rx_buf_[off + 1];
+                off += 2;
+            } else if (plen == 127) {
+                plen = 0;
+                for (int i = 0; i < 8; ++i) plen = (plen << 8) | rx_buf_[off + i];
+                off += 8;
+            }
+            uint8_t mask[4]{};
+            if (masked) {
+                std::memcpy(mask, rx_buf_.data() + off, 4);
+                off += 4;
+            }
+            if (plen > 65536) return -1;
+            if (!ensure_bytes(hdr_len + static_cast<size_t>(plen), deadline)) return -1;
+
+            std::vector<uint8_t> payload(static_cast<size_t>(plen));
+            if (plen > 0) {
+                const uint8_t* src = rx_buf_.data() + off;
+                for (size_t i = 0; i < plen; ++i) {
+                    payload[i] = masked ? static_cast<uint8_t>(src[i] ^ mask[i & 3]) : src[i];
+                }
+            }
+            rx_pos_ += hdr_len + static_cast<size_t>(plen);
+            compact_rx();
+
+            if (opcode == 0x0A) {
+                if (payload.empty() ||
+                    (payload.size() == sizeof(nonce) && std::memcmp(payload.data(), nonce, sizeof(nonce)) == 0)) {
+                    auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count();
+                    return static_cast<int>(dt < 1 ? 1 : dt);
+                }
+                continue;
+            }
+            if (opcode == 0x09) {
+                send_frame(0x0A, payload.data(), payload.size(), std::max(remaining_ms(deadline), 1000));
+                continue;
+            }
+            if (opcode == 0x08) {
+                closed_ = true;
+                return -1;
+            }
+            // Unexpected data frame during idle ping probe: bail out cleanly.
+            return -1;
+        }
+    } catch (...) {
+        return -1;
+    }
+}
+
 void WsClient::close() {
     if (!closed_ && stream_.valid()) {
         closed_ = true;
@@ -2398,6 +2531,308 @@ std::vector<uint8_t> WsClient::recv(int timeout_ms) {
         throw std::runtime_error("服务器响应超时");
     }
     return std::move(*r);
+}
+
+namespace {
+
+bool is_non_public_addr(const dns::ResolvedAddr& a) {
+    if (a.family == AF_INET) {
+        uint8_t b0 = a.addr[0], b1 = a.addr[1];
+        if (b0 == 0 || b0 == 10 || b0 == 127) return true;
+        if (b0 == 100 && (b1 >= 64 && b1 <= 127)) return true;
+        if (b0 == 169 && b1 == 254) return true;
+        if (b0 == 172 && (b1 >= 16 && b1 <= 31)) return true;
+        if (b0 == 192 && b1 == 168) return true;
+        if (b0 == 198 && (b1 == 18 || b1 == 19)) return true;
+        return false;
+    }
+    if (a.family == AF_INET6) {
+        bool loopback = true;
+        for (int i = 0; i < 15; ++i) if (a.addr[i] != 0) loopback = false;
+        if (loopback && a.addr[15] == 1) return true;
+        if ((a.addr[0] & 0xFE) == 0xFC) return true;
+        if (a.addr[0] == 0xFE && (a.addr[1] & 0xC0) == 0x80) return true;
+        return false;
+    }
+    return false;
+}
+
+std::string subnet_key(const dns::ResolvedAddr& a) {
+    if (a.family == AF_INET) {
+        return "4:" + std::to_string(a.addr[0]) + "." + std::to_string(a.addr[1]) + "." + std::to_string(a.addr[2]);
+    }
+    if (a.family == AF_INET6) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "6:%02x%02x%02x%02x%02x%02x",
+                      a.addr[0], a.addr[1], a.addr[2], a.addr[3], a.addr[4], a.addr[5]);
+        return buf;
+    }
+    return "?";
+}
+
+} // namespace
+
+std::optional<WsRaceResult> race_ws_origin(const std::vector<WsProbeTarget>& targets,
+                                           int timeout_ms,
+                                           size_t max_candidates) {
+    if (targets.empty() || max_candidates == 0) return std::nullopt;
+    int64_t deadline = steady_now_ms() + std::max(timeout_ms, 1000);
+
+    // Resolve all primary and extra DNS hosts in parallel.
+    struct TargetAddrs {
+        ParsedUrl parsed;
+        std::vector<dns::ResolvedAddr> interleaved; // primary & extra subnets interleaved
+    };
+    std::vector<TargetAddrs> resolved(targets.size());
+    std::vector<std::thread> dns_threads;
+    dns_threads.reserve(targets.size());
+
+    for (size_t i = 0; i < targets.size(); ++i) {
+        std::string sample_url = targets[i].url;
+        if (sample_url.empty() && targets[i].make_request) {
+            sample_url = targets[i].make_request().first;
+        }
+        resolved[i].parsed = parse_url(sample_url);
+        dns_threads.emplace_back([&, i]() {
+            int dns_to = std::min(remaining_ms(deadline), 2000);
+            if (dns_to <= 0) return;
+            auto primary = dns::resolve(resolved[i].parsed.host, dns_to);
+            bool all_non_public = !primary.empty();
+            for (const auto& a : primary) {
+                if (!is_non_public_addr(a)) {
+                    all_non_public = false;
+                    break;
+                }
+            }
+
+            // Dedup primary by /24 (IPv4) /48 (IPv6)
+            std::vector<dns::ResolvedAddr> pri_dedup;
+            std::vector<std::string> seen_sub;
+            for (const auto& a : primary) {
+                auto sk = subnet_key(a);
+                if (std::find(seen_sub.begin(), seen_sub.end(), sk) == seen_sub.end()) {
+                    seen_sub.push_back(sk);
+                    pri_dedup.push_back(a);
+                }
+            }
+
+            // Resolve extra sibling hosts (unless primary is strictly proxy fake-IP / private)
+            std::vector<dns::ResolvedAddr> ext_dedup;
+            if (!all_non_public && !targets[i].extra_dns_hosts.empty()) {
+                std::vector<std::vector<dns::ResolvedAddr>> ext_lists(targets[i].extra_dns_hosts.size());
+                std::vector<std::thread> et;
+                for (size_t j = 0; j < targets[i].extra_dns_hosts.size(); ++j) {
+                    et.emplace_back([&, j]() {
+                        int rem = std::min(remaining_ms(deadline), 1500);
+                        if (rem > 0) {
+                            ext_lists[j] = dns::resolve(targets[i].extra_dns_hosts[j], rem);
+                        }
+                    });
+                }
+                for (auto& t : et) t.join();
+                for (const auto& list : ext_lists) {
+                    for (const auto& a : list) {
+                        if (is_non_public_addr(a)) continue;
+                        auto sk = subnet_key(a);
+                        if (std::find(seen_sub.begin(), seen_sub.end(), sk) == seen_sub.end()) {
+                            seen_sub.push_back(sk);
+                            ext_dedup.push_back(a);
+                        }
+                    }
+                }
+            }
+
+            // Interleave primary and extra subnets so both CDN edges and direct origin IPs
+            // are represented early in the candidate list.
+            size_t pi = 0, ei = 0;
+            while (pi < pri_dedup.size() || ei < ext_dedup.size()) {
+                if (pi < pri_dedup.size()) resolved[i].interleaved.push_back(pri_dedup[pi++]);
+                if (ei < ext_dedup.size()) resolved[i].interleaved.push_back(ext_dedup[ei++]);
+            }
+        });
+    }
+    for (auto& t : dns_threads) t.join();
+
+    // Round-robin across targets so every target host gets represented up to max_candidates.
+    struct Candidate {
+        size_t target_idx = 0;
+        std::string host;
+        uint16_t port = 443;
+        dns::ResolvedAddr addr{};
+    };
+    std::vector<Candidate> cands;
+    std::vector<size_t> cursors(targets.size(), 0);
+    std::vector<std::string> seen_host_sub;
+    while (cands.size() < max_candidates) {
+        bool progressed = false;
+        for (size_t i = 0; i < targets.size() && cands.size() < max_candidates; ++i) {
+            while (cursors[i] < resolved[i].interleaved.size()) {
+                const auto& a = resolved[i].interleaved[cursors[i]++];
+                std::string key = to_lower_ascii(resolved[i].parsed.host) + "|" + subnet_key(a);
+                if (std::find(seen_host_sub.begin(), seen_host_sub.end(), key) == seen_host_sub.end()) {
+                    seen_host_sub.push_back(std::move(key));
+                    cands.push_back(Candidate{i, resolved[i].parsed.host, resolved[i].parsed.port, a});
+                    progressed = true;
+                    break;
+                }
+            }
+        }
+        if (!progressed) break;
+    }
+
+    if (cands.empty()) return std::nullopt;
+
+    // Single candidate (e.g. proxy fake-IP or single origin IP): connect directly without ping overhead.
+    if (cands.size() == 1) {
+        const auto& c = cands[0];
+        std::string url = targets[c.target_idx].url;
+        Headers hdrs = targets[c.target_idx].headers;
+        if (targets[c.target_idx].make_request) {
+            auto req = targets[c.target_idx].make_request();
+            url = std::move(req.first);
+            hdrs = std::move(req.second);
+        }
+        try {
+            auto ws = WsClient::connect_addr(url, c.addr, hdrs, remaining_ms(deadline));
+            FastestIpCache::instance().put(c.host, c.port, c.addr);
+            trace("net: ws origin race single candidate %s -> %s",
+                  c.host.c_str(), format_resolved_addr(c.addr).c_str());
+            return WsRaceResult{std::move(ws), c.host, url, c.addr, 0};
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+
+    struct ProbeOutcome {
+        bool ok = false;
+        WsClient ws;
+        std::string host;
+        std::string url;
+        uint16_t port = 443;
+        dns::ResolvedAddr addr{};
+        int ping_rtt_ms = -1;
+    };
+    struct RaceState {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::vector<ProbeOutcome> outcomes;
+        size_t completed = 0;
+        size_t total = 0;
+        bool any_ok = false;
+        bool closed = false;
+    };
+    auto st = std::make_shared<RaceState>();
+    st->outcomes.resize(cands.size());
+    st->total = cands.size();
+
+    for (size_t idx = 0; idx < cands.size(); ++idx) {
+        const auto c = cands[idx];
+        std::string url = targets[c.target_idx].url;
+        Headers hdrs = targets[c.target_idx].headers;
+        if (targets[c.target_idx].make_request) {
+            auto req = targets[c.target_idx].make_request();
+            url = std::move(req.first);
+            hdrs = std::move(req.second);
+        }
+        std::thread([st, idx, c, url = std::move(url), hdrs = std::move(hdrs), deadline]() {
+            ProbeOutcome out;
+            out.host = c.host;
+            out.url = url;
+            out.port = c.port;
+            out.addr = c.addr;
+            try {
+                int rem = remaining_ms(deadline);
+                if (rem > 100) {
+                    auto ws = WsClient::connect_addr(url, c.addr, hdrs, rem);
+                    int p1 = ws.ping_rtt_ms(std::min(remaining_ms(deadline), 2000));
+                    if (p1 >= 0) {
+                        int best_ping = p1;
+                        int rem2 = remaining_ms(deadline);
+                        if (rem2 > p1 + 250) {
+                            int p2 = ws.ping_rtt_ms(std::min(rem2, 1500));
+                            if (p2 >= 0) best_ping = std::min(best_ping, p2);
+                        }
+                        out.ok = true;
+                        out.ws = std::move(ws);
+                        out.ping_rtt_ms = best_ping;
+                    } else {
+                        ws.close();
+                    }
+                }
+            } catch (...) {
+            }
+
+            bool drop_now = false;
+            {
+                std::lock_guard<std::mutex> lk(st->mu);
+                if (st->closed) {
+                    drop_now = true;
+                } else {
+                    if (out.ok) {
+                        trace("net: ws origin probe %s (%s) pong=%dms",
+                              out.host.c_str(), format_resolved_addr(out.addr).c_str(), out.ping_rtt_ms);
+                        st->any_ok = true;
+                    }
+                    st->outcomes[idx] = std::move(out);
+                    st->completed++;
+                }
+            }
+            if (drop_now && out.ok) {
+                out.ws.close();
+            }
+            st->cv.notify_all();
+        }).detach();
+    }
+
+    // Wait for first successful WS Pong, then allow a 700ms window for other fast nodes
+    // (e.g. CN direct vs US West CDN) to finish their Pings so we compare true origin RTT
+    // without blocking on dead/stalled IPs.
+    {
+        std::unique_lock<std::mutex> lk(st->mu);
+        int rem0 = remaining_ms(deadline);
+        if (rem0 > 0) {
+            st->cv.wait_for(lk, std::chrono::milliseconds(rem0), [&]() {
+                return st->any_ok || st->completed >= st->total;
+            });
+        }
+        if (st->any_ok && st->completed < st->total) {
+            int extra = std::min(remaining_ms(deadline), 700);
+            if (extra > 0) {
+                st->cv.wait_for(lk, std::chrono::milliseconds(extra), [&]() {
+                    return st->completed >= st->total;
+                });
+            }
+        }
+        st->closed = true;
+
+        int best_idx = -1;
+        for (size_t i = 0; i < st->outcomes.size(); ++i) {
+            if (!st->outcomes[i].ok) continue;
+            if (best_idx < 0 || st->outcomes[i].ping_rtt_ms < st->outcomes[best_idx].ping_rtt_ms) {
+                best_idx = static_cast<int>(i);
+            }
+        }
+
+        std::optional<WsRaceResult> winner;
+        if (best_idx >= 0) {
+            auto& w = st->outcomes[best_idx];
+            auto prev = FastestIpCache::instance().get(w.host, w.port);
+            FastestIpCache::instance().put(w.host, w.port, w.addr);
+            if (!prev || !same_resolved_addr(*prev, w.addr)) {
+                pool::invalidate_host(w.host);
+            }
+            trace("net: ws origin race won by %s (%s) pong=%dms (%zu/%zu finished)",
+                  w.host.c_str(), format_resolved_addr(w.addr).c_str(), w.ping_rtt_ms,
+                  st->completed, st->total);
+            winner = WsRaceResult{std::move(w.ws), w.host, w.url, w.addr, w.ping_rtt_ms};
+        }
+        for (size_t i = 0; i < st->outcomes.size(); ++i) {
+            if (static_cast<int>(i) != best_idx && st->outcomes[i].ok) {
+                st->outcomes[i].ws.close();
+            }
+        }
+        return winner;
+    }
 }
 
 } // namespace vk::net

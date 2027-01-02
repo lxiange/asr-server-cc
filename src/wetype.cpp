@@ -146,6 +146,23 @@ struct WeTypeEngine::Client {
         return c;
     }
 
+    static std::pair<std::unique_ptr<Client>, int> open_origin_race(int timeout_ms = 4500,
+                                                                    bool do_handshake = true) {
+        net::WsProbeTarget t;
+        t.url = std::string("wss://") + kHost + "/";
+        t.headers = {{"Sec-WebSocket-Protocol", "wxws_pb"}};
+        t.extra_dns_hosts = {"oversea.wetype.weixin.qq.com", "sh.wetype.weixin.qq.com"};
+        if (auto win = net::race_ws_origin({t}, timeout_ms, 6)) {
+            auto c = std::make_unique<Client>();
+            c->ws = std::move(win->ws);
+            trace("wetype: best IP elected by WS pong -> %s (%dms)",
+                  net::dns::format_addr(win->addr).c_str(), win->ping_rtt_ms);
+            if (do_handshake) c->handshake();
+            return {std::move(c), win->ping_rtt_ms};
+        }
+        return {nullptr, -1};
+    }
+
     const uint8_t* key32() const {
         if (!session_key.has_value() || session_key->size() != 32) {
             throw std::runtime_error("微信会话密钥缺失");
@@ -227,7 +244,13 @@ struct WeTypeEngine::Client {
         uin = std::to_string(*issued);
     }
 
-    std::pair<std::string, std::string> voice(const VoicePacket& p) {
+    struct VoiceReply {
+        std::string text;
+        std::string polished;
+        bool is_final = false;
+    };
+
+    VoiceReply voice(const VoicePacket& p) {
         pb::PBuf inner;
         inner.s(2, p.voice_id);
         if (p.opus && !p.opus->empty()) {
@@ -263,7 +286,11 @@ struct WeTypeEngine::Client {
         auto top = pb::parse(plain);
         auto inner_bytes = top.bytes(1);
         auto f = inner_bytes.has_value() ? pb::parse(*inner_bytes) : pb::parse(plain);
-        return {f.str(4).value_or(""), f.str(14).value_or("")};
+        return VoiceReply{
+            f.str(4).value_or(""),
+            f.str(14).value_or(""),
+            f.varint(5).value_or(0) == 1,
+        };
     }
 
     std::vector<uint8_t> request(const std::string& path,
@@ -393,6 +420,21 @@ WeTypeEngine::~WeTypeEngine() {
     join_warm();
 }
 
+int WeTypeEngine::ping_origin_ms(int timeout_ms) {
+    try {
+        int tmo = timeout_ms > 0 ? std::max(timeout_ms, 3000) : 4500;
+        auto [c, rtt] = Client::open_origin_race(tmo, false);
+        if (c) {
+            if (rtt <= 0) rtt = c->ws.ping_rtt_ms(2000);
+            c->ws.close();
+            return rtt;
+        }
+        return -1;
+    } catch (...) {
+        return -1;
+    }
+}
+
 std::pair<std::unique_ptr<WeTypeEngine::Client>, bool> WeTypeEngine::take_client() {
     while (true) {
         WarmClient entry;
@@ -446,6 +488,25 @@ void WeTypeEngine::prewarm() {
         opening_ += need;
     }
 
+    if (need >= 1 && !net::has_fastest_ip(kHost, 443)) {
+        std::unique_ptr<Client> raced;
+        try {
+            raced = Client::open_origin_race().first;
+        } catch (const std::exception& e) {
+            trace("wetype: ws origin race failed: %s", e.what());
+        }
+        if (raced && !raced->dead) {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (opening_ > 0) --opening_;
+            pool_.push_back(WarmClient{std::move(raced), steady_clock::now()});
+            while (pool_.size() > target) pool_.pop_front();
+            trace("wetype: warm client ready from origin race (pool=%zu/%zu)", pool_.size(), target);
+            --need;
+        }
+    }
+
+    if (need == 0) return;
+
     auto open_one = [this, target]() {
         std::unique_ptr<Client> c;
         try {
@@ -485,10 +546,11 @@ std::string WeTypeEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Par
     uint64_t seq = 0;
     std::string text;
     std::string polished;
+    bool asr_final = false;
 
     auto send_pkt = [&](const std::vector<uint8_t>* opus, uint64_t pkt_seq, bool is_end) {
         VoicePacket pkt{voice_id, opus, pkt_seq, total, is_end};
-        std::pair<std::string, std::string> res;
+        Client::VoiceReply res;
         try {
             res = c->voice(pkt);
         } catch (...) {
@@ -497,12 +559,15 @@ std::string WeTypeEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Par
             res = c->voice(pkt);
         }
         reused = false;
-        if (!res.first.empty()) {
-            if (partial) partial(res.first);
-            text = res.first;
+        if (!res.text.empty()) {
+            if (partial) partial(res.text);
+            text = res.text;
         }
-        if (!res.second.empty()) {
-            polished = res.second;
+        if (!res.polished.empty()) {
+            polished = res.polished;
+        }
+        if (res.is_final) {
+            asr_final = true;
         }
     };
 
@@ -545,16 +610,32 @@ std::string WeTypeEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Par
         }
     }
     upload(packets, true);
-    trace("wetype: all audio uploaded (seq=%llu, text=%zu bytes, polished=%zu bytes)",
-          static_cast<unsigned long long>(seq), text.size(), polished.size());
+    trace("wetype: all audio uploaded (seq=%llu, final=%d, text=%zu bytes, polished=%zu bytes)",
+          static_cast<unsigned long long>(seq), asr_final ? 1 : 0, text.size(), polished.size());
 
+    // Phase 1: Wait for server ASR finalization (protobuf field 5 == 1).
+    // - On silence/accidental tap, the server already replies final=1 with text="" on the
+    //   end packet, so we exit immediately (~180ms) instead of polling for 3+ seconds.
+    // - On long batch uploads, polling until final=1 prevents returning a truncated interim
+    //   result and guarantees final punctuation/corrections are included.
+    if (!asr_final) {
+        static constexpr int kFinalPollMs[] = {80, 100, 120, 150, 200, 250, 250, 250};
+        for (size_t i = 0; i < sizeof(kFinalPollMs) / sizeof(kFinalPollMs[0]) && !asr_final; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(kFinalPollMs[i]));
+            send_pkt(nullptr, 0, true);
+            trace("wetype: final poll #%zu (final=%d, text=%zu bytes, polished=%zu bytes)",
+                  i + 1, asr_final ? 1 : 0, text.size(), polished.size());
+        }
+    }
+
+    // Phase 2: If server-side polish is enabled and we got non-empty text without a polish
+    // rewrite yet, do up to 2 short extra polls. WeType only populates field 14 when it
+    // chooses to rewrite the utterance, so capping at 2 polls avoids a 3s stall on clean speech.
     const bool want_polish = polish_.load(std::memory_order_relaxed);
-    if (want_polish || text.empty()) {
-        static constexpr int kPollScheduleMs[] = {120, 150, 180, 220, 250, 250, 250, 250};
-        for (size_t i = 0; i < sizeof(kPollScheduleMs) / sizeof(kPollScheduleMs[0]); ++i) {
-            if (!polished.empty()) break;
-            if (!want_polish && !text.empty()) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(kPollScheduleMs[i]));
+    if (want_polish && !text.empty() && polished.empty()) {
+        static constexpr int kPolishPollMs[] = {150, 250};
+        for (size_t i = 0; i < sizeof(kPolishPollMs) / sizeof(kPolishPollMs[0]) && polished.empty(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(kPolishPollMs[i]));
             send_pkt(nullptr, 0, true);
             trace("wetype: polish poll #%zu (text=%zu bytes, polished=%zu bytes)",
                   i + 1, text.size(), polished.size());

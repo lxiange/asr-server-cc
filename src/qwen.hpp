@@ -21,6 +21,7 @@ public:
     void set_polish(bool enabled) override { polish_.store(enabled, std::memory_order_relaxed); }
     bool polish_enabled() const override { return polish_.load(std::memory_order_relaxed); }
     std::string run(std::shared_ptr<audio::AudioChannel> audio, PartialFn partial) override;
+    static int ping_origin_ms(int timeout_ms = 4500);
 
 private:
     struct Session;

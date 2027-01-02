@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -43,6 +44,8 @@ std::optional<DnsAnswer> parse_response(const uint8_t* pkt, size_t len, uint16_t
 std::vector<ResolvedAddr> parse_hosts(std::string_view content, std::string_view host);
 std::vector<ResolvedAddr> parse_resolv_conf(std::string_view content);
 std::vector<ResolvedAddr> resolve(const std::string& host, int timeout_ms = 5000);
+std::string format_addr(const ResolvedAddr& addr);
+std::optional<ResolvedAddr> parse_ip(std::string_view s);
 void clear_cache();
 void invalidate_host(const std::string& host);
 
@@ -61,6 +64,11 @@ public:
     TlsStream& operator=(TlsStream&& other) noexcept;
 
     static TlsStream connect(const std::string& host, uint16_t port, bool use_tls, int timeout_ms = 10000);
+    static TlsStream connect_addr(const std::string& host,
+                                  const dns::ResolvedAddr& addr,
+                                  uint16_t port,
+                                  bool use_tls,
+                                  int timeout_ms = 10000);
 
     bool valid() const { return fd_ >= 0; }
     int fd() const { return fd_; }
@@ -77,6 +85,7 @@ public:
     void close();
 
 private:
+    static TlsStream connect_fd(int fd, const std::string& host, bool use_tls, int64_t deadline_ms);
     int fd_ = -1;
     void* ssl_ = nullptr; // MbedSslBox*
     std::string host_;
@@ -95,10 +104,14 @@ void put(const std::string& host, uint16_t port, bool tls, TlsStream s);
 void prewarm(const std::string& host, uint16_t port = 443, bool tls = true, size_t want = 1);
 // Drops expired/dead idle streams (called periodically).
 void sweep();
+// Drops all pooled idle streams for host (e.g. after switching fastest IP).
+void invalidate_host(const std::string& host);
 } // namespace pool
 
 // Measures TCP handshake RTT (in ms) to host:port. Returns >= 0 on success, -1 on failure/timeout.
 int tcp_ping_ms(const std::string& host, uint16_t port = 443, int timeout_ms = 3000);
+// True if FastestIpCache currently holds an unexpired IP for (host, port).
+bool has_fastest_ip(const std::string& host, uint16_t port = 443);
 
 struct HttpResponse {
     int status = 0;
@@ -178,6 +191,10 @@ public:
     static WsClient connect(std::string_view url,
                             const Headers& headers = {},
                             int timeout_ms = 10000);
+    static WsClient connect_addr(std::string_view url,
+                                 const dns::ResolvedAddr& addr,
+                                 const Headers& headers = {},
+                                 int timeout_ms = 10000);
 
     bool valid() const { return stream_.valid(); }
     int fd() const { return stream_.fd(); }
@@ -192,6 +209,9 @@ public:
     void send_binary(const std::vector<uint8_t>& data, int timeout_ms = 15000);
     void send_text(std::string_view text, int timeout_ms = 15000);
     void send_ping(int timeout_ms = 10000);
+    // Sends a WebSocket Ping frame with a unique payload and waits for the matching Pong.
+    // Returns round-trip time in milliseconds (>= 1), or -1 on error/timeout.
+    int ping_rtt_ms(int timeout_ms = 3000);
     void close();
 
     // Receive next complete Text or Binary message. Throws on timeout/close/error.
@@ -212,5 +232,31 @@ private:
     bool ensure_bytes(size_t need, int64_t deadline_ms);
     void compact_rx();
 };
+
+struct WsProbeTarget {
+    std::string url;
+    Headers headers;
+    // Optional sibling hostnames whose DNS records serve the same service under the primary
+    // target's TLS SNI and HTTP Host (e.g. direct CN origin vs global CDN edge).
+    std::vector<std::string> extra_dns_hosts;
+    // Optional factory invoked per candidate when each probe needs fresh auth/query parameters.
+    std::function<std::pair<std::string, Headers>()> make_request;
+};
+
+struct WsRaceResult {
+    WsClient ws;
+    std::string host;
+    std::string url;
+    dns::ResolvedAddr addr{};
+    int ping_rtt_ms = -1;
+};
+
+// Probes candidate WebSocket endpoints in parallel across distinct /24 IPv4 (and /48 IPv6)
+// subnets, measuring true origin round-trip via WebSocket Ping/Pong rather than TCP SYN to
+// a nearby CDN edge. Caches the winning IP in FastestIpCache and returns the already-upgraded
+// winning WsClient ready for use or warm-pooling.
+std::optional<WsRaceResult> race_ws_origin(const std::vector<WsProbeTarget>& targets,
+                                           int timeout_ms = 4500,
+                                           size_t max_candidates = 6);
 
 } // namespace vk::net

@@ -181,6 +181,37 @@ struct QwenEngine::Session {
         return s;
     }
 
+    static std::pair<std::unique_ptr<Session>, int> open_origin_race(int timeout_ms = 4500) {
+        std::mutex auth_mu;
+        std::map<std::string, QwenAuth> auth_by_url;
+        net::WsProbeTarget t;
+        t.url = "wss://voice-input.qianwen.com/ws/v1/voice";
+        t.extra_dns_hosts = {"voice-input-cn.qianwen.com"};
+        t.make_request = [&]() -> std::pair<std::string, net::Headers> {
+            auto a = QwenAuth::make();
+            std::string url = "wss://voice-input.qianwen.com/ws/v1/voice?" + a.query();
+            auto hdrs = a.headers();
+            {
+                std::lock_guard<std::mutex> lk(auth_mu);
+                auth_by_url[url] = a;
+            }
+            return {std::move(url), std::move(hdrs)};
+        };
+        if (auto win = net::race_ws_origin({t}, timeout_ms, 6)) {
+            auto s = std::make_unique<Session>();
+            {
+                std::lock_guard<std::mutex> lk(auth_mu);
+                auto it = auth_by_url.find(win->url);
+                if (it != auth_by_url.end()) s->auth = it->second;
+            }
+            s->ws = std::move(win->ws);
+            trace("qwen: best IP elected by WS pong -> %s (%dms)",
+                  net::dns::format_addr(win->addr).c_str(), win->ping_rtt_ms);
+            return {std::move(s), win->ping_rtt_ms};
+        }
+        return {nullptr, -1};
+    }
+
     void note_session(const std::string& id, const std::optional<std::string>& round) {
         session_id = id;
         if (round && !round->empty()) {
@@ -345,6 +376,21 @@ QwenEngine::~QwenEngine() {
     join_warm();
 }
 
+int QwenEngine::ping_origin_ms(int timeout_ms) {
+    try {
+        int tmo = timeout_ms > 0 ? std::max(timeout_ms, 3000) : 4500;
+        auto [s, rtt] = Session::open_origin_race(tmo);
+        if (s) {
+            if (rtt <= 0) rtt = s->ws.ping_rtt_ms(2000);
+            s->ws.close();
+            return rtt;
+        }
+        return -1;
+    } catch (...) {
+        return -1;
+    }
+}
+
 namespace {
 // Measured: the qianwen server pings idle WebSockets and closes them ~10s later if no pong comes
 // back (client-initiated pings do not help). The keep-warm loop services every warm session every
@@ -411,6 +457,24 @@ void QwenEngine::prewarm() {
         }
 
         std::atomic<bool> any_ok{false};
+        if (need >= 1 && !net::has_fastest_ip("voice-input.qianwen.com", 443)) {
+            std::unique_ptr<Session> raced;
+            try {
+                raced = Session::open_origin_race().first;
+            } catch (const std::exception& e) {
+                trace("qwen: ws origin race failed: %s", e.what());
+            }
+            if (raced) {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (opening_ > 0) --opening_;
+                any_ok.store(true, std::memory_order_relaxed);
+                warm_.push_back(WarmEntry{std::move(raced), std::chrono::steady_clock::now()});
+                while (warm_.size() > target) warm_.pop_front();
+                trace("qwen: warm ws ready from origin race (pool=%zu/%zu)", warm_.size(), target);
+                --need;
+            }
+        }
+
         auto open_one = [this, target, &any_ok]() {
             std::unique_ptr<Session> s;
             try {
@@ -430,7 +494,7 @@ void QwenEngine::prewarm() {
 
         if (need == 1) {
             open_one();
-        } else {
+        } else if (need > 1) {
             std::vector<std::thread> workers;
             workers.reserve(need);
             for (size_t i = 0; i < need; ++i) {
