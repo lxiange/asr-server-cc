@@ -43,6 +43,8 @@ std::optional<DnsAnswer> parse_response(const uint8_t* pkt, size_t len, uint16_t
 std::vector<ResolvedAddr> parse_hosts(std::string_view content, std::string_view host);
 std::vector<ResolvedAddr> parse_resolv_conf(std::string_view content);
 std::vector<ResolvedAddr> resolve(const std::string& host, int timeout_ms = 5000);
+void clear_cache();
+void invalidate_host(const std::string& host);
 
 } // namespace dns
 

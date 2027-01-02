@@ -16,6 +16,8 @@ public:
     ~WeTypeEngine() override;
 
     void prewarm() override;
+    void set_polish(bool enabled) override { polish_.store(enabled, std::memory_order_relaxed); }
+    bool polish_enabled() const override { return polish_.load(std::memory_order_relaxed); }
     std::string run(std::shared_ptr<audio::AudioChannel> audio, PartialFn partial) override;
 
 private:
@@ -27,6 +29,7 @@ private:
     std::mutex mu_;
     std::deque<WarmClient> pool_;
     size_t opening_ = 0;
+    std::atomic<bool> polish_{true};
 
     std::pair<std::unique_ptr<Client>, bool> take_client();
 };

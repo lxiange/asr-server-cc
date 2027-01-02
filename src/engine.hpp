@@ -22,6 +22,10 @@ public:
     // Must be idempotent and cheap when already warm (it is called periodically).
     virtual void prewarm() {}
 
+    // Enables or disables upstream server-side text polishing where supported.
+    virtual void set_polish(bool /*enabled*/) {}
+    virtual bool polish_enabled() const { return false; }
+
     // Runs prewarm() on a background thread (at most one at a time per engine).
     void prewarm_async() {
         std::lock_guard<std::mutex> lk(warm_mu_);

@@ -132,7 +132,9 @@ struct QwenAuth {
 struct Transcript {
     PartialFn partial;
     std::string asr;
+    std::string polished;
     bool asr_done = false;
+    bool polish_done = false;
 
     void walk(const Json& v) {
         if (auto obj = v.as_object()) {
@@ -189,8 +191,9 @@ struct QwenEngine::Session {
         attached = true;
     }
 
-    std::vector<uint8_t> attach_packet() const {
+    std::vector<uint8_t> attach_packet(bool polish) const {
         std::string reqt = std::to_string(now_ms());
+        const char* polish_mode = polish ? "on" : "off";
         Json asr = Json::object({
             {"body", Json::object({
                 {"bitDepth", "16"},
@@ -202,7 +205,7 @@ struct QwenEngine::Session {
                 {"type", "manualStreamStop"},
             })},
             {"chid", auth.chid},
-            {"header", Json::object({{"clt-acs-reqt", reqt}, {"ai_polish_mode", "off"}})},
+            {"header", Json::object({{"clt-acs-reqt", reqt}, {"ai_polish_mode", polish_mode}})},
             {"param", Json::object({})},
             {"route", "/app/live/init"},
         });
@@ -214,7 +217,7 @@ struct QwenEngine::Session {
             {"endpoint_config", Json::object({})},
             {"from", "kkframenew_quark_asr"},
             {"scene", "voice_input_assistant"},
-            {"ai_polish_mode", "off"},
+            {"ai_polish_mode", polish_mode},
         });
         pb::PBuf pb;
         pb.s(1, "/voice_assistant/channel/attach")
@@ -248,18 +251,18 @@ struct QwenEngine::Session {
         return base("/voice_assistant/channel/asr/complete").data;
     }
 
-    void ensure_attach() {
+    void ensure_attach(bool polish) {
         if (attached && !session_id.empty()) return;
         try {
-            attach();
+            attach(polish);
         } catch (...) {
             dead = true;
             throw;
         }
     }
 
-    void attach() {
-        ws.send_binary(attach_packet(), 5000);
+    void attach(bool polish) {
+        ws.send_binary(attach_packet(polish), 5000);
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3500);
         while (std::chrono::steady_clock::now() < deadline && session_id.empty()) {
             auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -287,8 +290,36 @@ struct QwenEngine::Session {
         std::string s(reinterpret_cast<const char*>(d.data()), d.size());
         auto v = Json::parse(s);
         if (!v) return;
+        std::string route = (*v)["route"].as_string().value_or("");
+        if (route == "/voice_assistant/voiceInput/polish/result") {
+            std::string content_text;
+            std::string rewrite_text;
+            if (const auto* msgs = (*v)["data"]["messages"].as_array()) {
+                for (const auto& m : *msgs) {
+                    if (auto c = m["content"].as_string(); c && !c->empty()) {
+                        content_text = *c;
+                    }
+                    if (auto rq = m["meta_data"]["rewrite_query"].as_string(); rq && !rq->empty()) {
+                        rewrite_text = *rq;
+                    }
+                }
+            }
+            if (!content_text.empty()) {
+                t.polished = std::move(content_text);
+            } else if (!rewrite_text.empty()) {
+                t.polished = std::move(rewrite_text);
+            }
+            t.polish_done = true;
+            if (!t.polished.empty() && t.partial) {
+                t.partial(t.polished);
+            }
+            return;
+        }
+        if (route.contains("/polish/")) {
+            return;
+        }
         if (auto sid = (*v)["data"]["sessionId"].as_string(); sid && !sid->empty()) {
-            if ((*v)["route"].as_string().value_or("") == "/voice_assistant/channel/attach") {
+            if (route == "/voice_assistant/channel/attach") {
                 note_session(*sid, (*v)["data"]["roundId"].as_string());
             }
             if (auto nr = (*v)["data"]["newRoundId"].as_string(); nr && !nr->empty()) {
@@ -300,7 +331,16 @@ struct QwenEngine::Session {
     }
 };
 
-QwenEngine::QwenEngine() = default;
+namespace {
+bool qwen_polish_env() {
+    const char* v = std::getenv("VK_QWEN_POLISH");
+    if (!v) return false;
+    auto lo = to_lower_ascii(v);
+    return lo == "1" || lo == "true";
+}
+} // namespace
+
+QwenEngine::QwenEngine() : polish_(qwen_polish_env()) {}
 QwenEngine::~QwenEngine() {
     join_warm();
 }
@@ -411,34 +451,35 @@ std::unique_ptr<QwenEngine::Session> QwenEngine::open_ws_session() {
     }
 }
 
-std::unique_ptr<QwenEngine::Session> QwenEngine::open_attached_session() {
+std::unique_ptr<QwenEngine::Session> QwenEngine::open_attached_session(bool polish) {
     auto s = open_ws_session();
-    s->ensure_attach();
+    s->ensure_attach(polish);
     return s;
 }
 
 std::string QwenEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, PartialFn partial) {
+    const bool want_polish = polish_.load(std::memory_order_relaxed);
     audio::Lead lead(std::move(audio_ch));
     // A used socket is never reused: re-attaching on it hangs non-deterministically (measured up
     // to 8s) and reusing the server's newRoundId yields no text. Take a warm unattached WebSocket
     // and attach fresh right now so the server's live streaming ASR never hits its ~20s idle fallback.
     auto s = take_warm();
-    trace("qwen: session ready (warm=%d)", s ? 1 : 0);
+    trace("qwen: session ready (warm=%d, polish=%d)", s ? 1 : 0, want_polish ? 1 : 0);
     prewarm_async();  // start preparing the next warm WS now, so back-to-back requests stay warm
     if (s) {
         try {
-            s->ensure_attach();
+            s->ensure_attach(want_polish);
         } catch (const std::exception& e) {
             trace("qwen: warm ws attach failed (%s), reopening fresh session", e.what());
             s->ws.close();
-            s = open_attached_session();
+            s = open_attached_session(want_polish);
         }
     } else {
-        s = open_attached_session();
+        s = open_attached_session(want_polish);
     }
     trace("qwen: attached");
 
-    Transcript t{std::move(partial), "", false};
+    Transcript t{std::move(partial), "", "", false, false};
     std::vector<uint8_t> pcm;
     pcm.reserve(kChunk * 4);
     size_t pcm_pos = 0;
@@ -533,10 +574,26 @@ std::string QwenEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Parti
                 s->handle(*d, t);
             }
         }
-        trace("qwen: finished waiting (asr_done=%d)", t.asr_done ? 1 : 0);
+        if (want_polish && t.asr_done && !t.polish_done) {
+            auto polish_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+            while (!t.polish_done && std::chrono::steady_clock::now() < polish_deadline) {
+                auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               polish_deadline - std::chrono::steady_clock::now())
+                               .count();
+                if (rem <= 0) break;
+                if (auto d = s->ws.recv_opt(static_cast<int>(rem))) {
+                    s->handle(*d, t);
+                }
+            }
+        }
+        trace("qwen: finished waiting (asr_done=%d, polish_done=%d)",
+              t.asr_done ? 1 : 0, t.polish_done ? 1 : 0);
     } catch (...) {
         s->ws.close();
         prewarm_async();
+        if (want_polish && !t.polished.empty()) {
+            return t.polished;
+        }
         if (!t.asr.empty()) {
             return t.asr;
         }
@@ -545,10 +602,11 @@ std::string QwenEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Parti
 
     s->ws.close();
     prewarm_async();  // have a fresh attached session ready for the next request
-    if (t.asr.empty()) {
+    std::string final_text = (want_polish && !t.polished.empty()) ? std::move(t.polished) : std::move(t.asr);
+    if (final_text.empty()) {
         throw std::runtime_error("千问没有识别文本");
     }
-    return t.asr;
+    return final_text;
 }
 
 } // namespace vk

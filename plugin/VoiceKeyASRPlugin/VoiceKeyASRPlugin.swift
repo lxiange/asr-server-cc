@@ -101,6 +101,10 @@ private final class VoiceKeyCore: @unchecked Sendable {
         vk_ctx_set_keepwarm(raw, enabled)
     }
 
+    func setPolish(_ enabled: Bool) {
+        vk_ctx_set_polish(raw, enabled)
+    }
+
     func onSystemWake() {
         vk_ctx_on_wake(raw)
     }
@@ -263,6 +267,7 @@ final class VoiceKeyASRPlugin: NSObject,
     private static let modelKey = "selectedModel"
     private static let modeKey = "transcriptionMode"
     private static let keepWarmKey = "keepWarm"
+    private static let polishKey = "aiPolish"
 
     private struct ConfigState {
         var host: HostServices?
@@ -270,6 +275,7 @@ final class VoiceKeyASRPlugin: NSObject,
         var selectedModelId: String = "wetype"
         var mode: VoiceKeyTranscriptionMode = .streaming
         var keepWarm: Bool = true
+        var polishEnabled: Bool = false
         var wakeObserver: NSObjectProtocol?
         var latencies: [String: VoiceKeyPingState] = [:]
     }
@@ -297,13 +303,15 @@ final class VoiceKeyASRPlugin: NSObject,
             ?? .streaming
 
         let savedKeepWarm = (host.userDefault(forKey: Self.keepWarmKey) as? Bool) ?? true
+        let savedPolish = (host.userDefault(forKey: Self.polishKey) as? Bool) ?? false
 
         let dataDir = host.pluginDataDirectory.appendingPathComponent("data", isDirectory: true)
         let core = VoiceKeyCore(dataDirectory: dataDir, defaultModel: savedModel, keepWarm: savedKeepWarm)
         if core == nil {
             Self.logger.error("Failed to initialize VoiceKey C++ core")
         } else {
-            Self.logger.info("VoiceKey ASR activated (model=\(savedModel), mode=\(savedMode.rawValue), keepWarm=\(savedKeepWarm))")
+            core?.setPolish(savedPolish)
+            Self.logger.info("VoiceKey ASR activated (model=\(savedModel), mode=\(savedMode.rawValue), keepWarm=\(savedKeepWarm), polish=\(savedPolish))")
         }
 
         let wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -323,6 +331,7 @@ final class VoiceKeyASRPlugin: NSObject,
             st.selectedModelId = savedModel
             st.mode = savedMode
             st.keepWarm = savedKeepWarm
+            st.polishEnabled = savedPolish
             st.wakeObserver = wakeObserver
             return prev
         }
@@ -376,6 +385,19 @@ final class VoiceKeyASRPlugin: NSObject,
         }
         host?.setUserDefault(enabled, forKey: Self.keepWarmKey)
         core?.setKeepWarm(enabled)
+    }
+
+    var polishEnabled: Bool {
+        state.withLock { $0.polishEnabled }
+    }
+
+    func setPolishEnabled(_ enabled: Bool) {
+        let (host, core): (HostServices?, VoiceKeyCore?) = state.withLock { st in
+            st.polishEnabled = enabled
+            return (st.host, st.core)
+        }
+        host?.setUserDefault(enabled, forKey: Self.polishKey)
+        core?.setPolish(enabled)
     }
 
     var dataDirectoryPath: String? {
@@ -574,6 +596,7 @@ private struct VoiceKeyASRSettingsView: View {
     @State private var selectedModel: String
     @State private var mode: VoiceKeyTranscriptionMode
     @State private var keepWarm: Bool
+    @State private var polishEnabled: Bool
     @State private var latencies: [String: VoiceKeyPingState]
     @State private var isPinging = false
     @State private var pingGeneration = 0
@@ -583,6 +606,7 @@ private struct VoiceKeyASRSettingsView: View {
         _selectedModel = State(initialValue: plugin.selectedModelId ?? "wetype")
         _mode = State(initialValue: plugin.transcriptionMode)
         _keepWarm = State(initialValue: plugin.keepWarmEnabled)
+        _polishEnabled = State(initialValue: plugin.polishEnabled)
         _latencies = State(initialValue: plugin.cachedLatencies)
     }
 
@@ -653,6 +677,17 @@ private struct VoiceKeyASRSettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
+            Section("Post-Processing") {
+                Toggle("Server-side AI polish", isOn: $polishEnabled)
+                    .onChange(of: polishEnabled) { _, newValue in
+                        plugin.setPolishEnabled(newValue)
+                    }
+
+                Text("Refines punctuation, spacing, and fluency on WeType, Qwen, and Doubao. Adds ~0.4–1.0 s on Qwen or ~0.6–3.3 s on WeType after stopping; disable for lowest latency.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("Performance") {
                 Toggle("Keep connections warm", isOn: $keepWarm)
                     .onChange(of: keepWarm) { _, newValue in
@@ -670,6 +705,7 @@ private struct VoiceKeyASRSettingsView: View {
             selectedModel = plugin.selectedModelId ?? "wetype"
             mode = plugin.transcriptionMode
             keepWarm = plugin.keepWarmEnabled
+            polishEnabled = plugin.polishEnabled
             latencies = plugin.cachedLatencies
             refreshLatencies()
         }

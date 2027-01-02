@@ -295,9 +295,21 @@ void vk_ctx_set_keepwarm(vk_ctx_t* ctx, bool enabled) {
     }
 }
 
+void vk_ctx_set_polish(vk_ctx_t* ctx, bool enabled) {
+    if (!ctx) return;
+    try {
+        if (ctx->wetype) ctx->wetype->set_polish(enabled);
+        if (ctx->qwen) ctx->qwen->set_polish(enabled);
+        if (ctx->doubao) ctx->doubao->set_polish(enabled);
+    } catch (...) {
+    }
+}
+
 void vk_ctx_on_wake(vk_ctx_t* ctx) {
     if (!ctx) return;
     try {
+        vk::net::dns::clear_cache();
+        vk::DoubaoEngine::reset_best_host();
         vk::net::pool::sweep();
         std::string active;
         bool kw = false;
@@ -315,14 +327,17 @@ void vk_ctx_on_wake(vk_ctx_t* ctx) {
 
 int vk_ping_model_ms(const char* model, int timeout_ms) {
     try {
+        int tmo = timeout_ms > 0 ? timeout_ms : 3000;
         std::string norm = normalize_model(model ? std::string_view(model) : std::string_view{}, "wetype");
+        if (norm == "doubao") {
+            return vk::DoubaoEngine::ping_best_host_ms(tmo);
+        }
         const char* host = "wetype.weixin.qq.com";
         if (norm == "qwen") host = "voice-input.qianwen.com";
-        else if (norm == "doubao") host = "frontier-audio-ime-ws.doubao.com";
         else if (norm == "iflytek") host = "100ime-iat-api.xfyun.cn";
         else if (norm == "baidu") host = "vse.baidu.com";
         else if (norm == "sogou") host = "ltalk.speech.sogou.com";
-        return vk::net::tcp_ping_ms(host, 443, timeout_ms > 0 ? timeout_ms : 3000);
+        return vk::net::tcp_ping_ms(host, 443, tmo);
     } catch (...) {
         return -1;
     }

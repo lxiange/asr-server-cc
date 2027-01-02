@@ -388,7 +388,7 @@ struct WeTypeEngine::Client {
     }
 };
 
-WeTypeEngine::WeTypeEngine() = default;
+WeTypeEngine::WeTypeEngine() : polish_(!wetype_no_polish()) {}
 WeTypeEngine::~WeTypeEngine() {
     join_warm();
 }
@@ -548,17 +548,22 @@ std::string WeTypeEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Par
     trace("wetype: all audio uploaded (seq=%llu, text=%zu bytes, polished=%zu bytes)",
           static_cast<unsigned long long>(seq), text.size(), polished.size());
 
-    if (!wetype_no_polish() || text.empty()) {
+    const bool want_polish = polish_.load(std::memory_order_relaxed);
+    if (want_polish || text.empty()) {
         static constexpr int kPollScheduleMs[] = {120, 150, 180, 220, 250, 250, 250, 250};
         for (size_t i = 0; i < sizeof(kPollScheduleMs) / sizeof(kPollScheduleMs[0]); ++i) {
             if (!polished.empty()) break;
+            if (!want_polish && !text.empty()) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(kPollScheduleMs[i]));
             send_pkt(nullptr, 0, true);
-            trace("wetype: polish poll #%zu (polished=%zu bytes)", i + 1, polished.size());
+            trace("wetype: polish poll #%zu (text=%zu bytes, polished=%zu bytes)",
+                  i + 1, text.size(), polished.size());
         }
     }
 
-    std::string final_text = polished.empty() ? std::move(text) : std::move(polished);
+    std::string final_text = (want_polish && !polished.empty())
+                                 ? std::move(polished)
+                                 : (text.empty() ? std::move(polished) : std::move(text));
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (c && !c->dead) {

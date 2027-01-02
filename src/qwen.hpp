@@ -18,6 +18,8 @@ public:
     // /channel/attach is sent at run() start because pre-attached sessions degrade
     // to non-streaming fallback on the server after ~20s of silence.
     void prewarm() override;
+    void set_polish(bool enabled) override { polish_.store(enabled, std::memory_order_relaxed); }
+    bool polish_enabled() const override { return polish_.load(std::memory_order_relaxed); }
     std::string run(std::shared_ptr<audio::AudioChannel> audio, PartialFn partial) override;
 
 private:
@@ -30,10 +32,11 @@ private:
     std::mutex mu_;
     std::deque<WarmEntry> warm_;
     size_t opening_ = 0;
+    std::atomic<bool> polish_{false};
 
     std::unique_ptr<Session> take_warm();
     static std::unique_ptr<Session> open_ws_session();
-    static std::unique_ptr<Session> open_attached_session();
+    static std::unique_ptr<Session> open_attached_session(bool polish);
 };
 
 } // namespace vk

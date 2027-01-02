@@ -13,6 +13,7 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -200,39 +201,184 @@ void set_nonblocking(int fd, bool nb) {
     ::fcntl(fd, F_SETFL, flags);
 }
 
-int tcp_connect_timeout(const std::string& host, uint16_t port, int timeout_ms) {
-    auto t_dns = std::chrono::steady_clock::now();
-    auto addrs = dns::resolve(host, std::min(timeout_ms, 5000));
-    trace("net: dns %s (%zu addr) took %.1fms", host.c_str(), addrs.size(),
-          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dns).count());
-    if (addrs.empty()) {
-        throw std::runtime_error("DNS 解析失败: " + host);
+namespace {
+
+struct FastestEntry {
+    dns::ResolvedAddr addr;
+    std::chrono::steady_clock::time_point expires;
+};
+
+struct FastestIpCache {
+    std::mutex mu;
+    std::map<std::string, FastestEntry> entries;
+
+    static FastestIpCache& instance() {
+        static FastestIpCache c;
+        return c;
     }
 
-    int64_t deadline = steady_now_ms() + timeout_ms;
-    auto t_conn = std::chrono::steady_clock::now();
-    int last_err = 0;
-    int connected_fd = -1;
+    static std::string make_key(const std::string& host, uint16_t port) {
+        return to_lower_ascii(host) + ":" + std::to_string(port);
+    }
 
-    for (const auto& a : addrs) {
+    std::optional<dns::ResolvedAddr> get(const std::string& host, uint16_t port) {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = entries.find(make_key(host, port));
+        if (it != entries.end() && std::chrono::steady_clock::now() < it->second.expires) {
+            return it->second.addr;
+        }
+        return std::nullopt;
+    }
+
+    void put(const std::string& host, uint16_t port, const dns::ResolvedAddr& addr) {
+        std::lock_guard<std::mutex> lk(mu);
+        entries[make_key(host, port)] = FastestEntry{
+            addr,
+            std::chrono::steady_clock::now() + std::chrono::seconds(600),
+        };
+    }
+
+    void invalidate_host(const std::string& host) {
+        std::string prefix = to_lower_ascii(host) + ":";
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto it = entries.begin(); it != entries.end();) {
+            if (it->first.starts_with(prefix)) it = entries.erase(it);
+            else ++it;
+        }
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lk(mu);
+        entries.clear();
+    }
+};
+
+std::string format_resolved_addr(const dns::ResolvedAddr& a) {
+    char buf[INET6_ADDRSTRLEN]{};
+    if (a.family == AF_INET) {
+        if (::inet_ntop(AF_INET, a.addr, buf, sizeof(buf))) return buf;
+    } else if (a.family == AF_INET6) {
+        if (::inet_ntop(AF_INET6, a.addr, buf, sizeof(buf))) return buf;
+    }
+    return "?";
+}
+
+bool same_resolved_addr(const dns::ResolvedAddr& a, const dns::ResolvedAddr& b) {
+    if (a.family != b.family) return false;
+    size_t n = (a.family == AF_INET) ? 4 : 16;
+    return std::memcmp(a.addr, b.addr, n) == 0;
+}
+
+bool fill_addr_sockaddr(const dns::ResolvedAddr& a, uint16_t port,
+                        struct sockaddr_storage& ss, socklen_t& slen) {
+    std::memset(&ss, 0, sizeof(ss));
+    if (a.family == AF_INET) {
+        auto* sin = reinterpret_cast<struct sockaddr_in*>(&ss);
+        sin->sin_family = AF_INET;
+        sin->sin_port = htons(port);
+        std::memcpy(&sin->sin_addr, a.addr, 4);
+        slen = sizeof(struct sockaddr_in);
+        return true;
+    }
+    if (a.family == AF_INET6) {
+        auto* sin6 = reinterpret_cast<struct sockaddr_in6*>(&ss);
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_port = htons(port);
+        std::memcpy(&sin6->sin6_addr, a.addr, 16);
+        slen = sizeof(struct sockaddr_in6);
+        return true;
+    }
+    return false;
+}
+
+// Pick up to `max_n` candidates covering distinct /24 IPv4 subnets first so every
+// geographic POP / CDN edge returned by multi-DNS gets raced in parallel.
+std::vector<dns::ResolvedAddr> select_race_candidates(const std::vector<dns::ResolvedAddr>& addrs,
+                                                      size_t max_n = 6) {
+    std::vector<dns::ResolvedAddr> chosen;
+    chosen.reserve(std::min(addrs.size(), max_n));
+    std::vector<bool> used(addrs.size(), false);
+
+    // Pass 1: one IPv4 per distinct /24 subnet
+    std::vector<uint32_t> seen_v4_24;
+    for (size_t i = 0; i < addrs.size() && chosen.size() < max_n; ++i) {
+        if (addrs[i].family != AF_INET) continue;
+        uint32_t net24 = (static_cast<uint32_t>(addrs[i].addr[0]) << 16) |
+                         (static_cast<uint32_t>(addrs[i].addr[1]) << 8) |
+                         static_cast<uint32_t>(addrs[i].addr[2]);
+        if (std::find(seen_v4_24.begin(), seen_v4_24.end(), net24) == seen_v4_24.end()) {
+            seen_v4_24.push_back(net24);
+            chosen.push_back(addrs[i]);
+            used[i] = true;
+        }
+    }
+    // Pass 2: one IPv6 per distinct /48 prefix (at most 2)
+    size_t v6_added = 0;
+    for (size_t i = 0; i < addrs.size() && chosen.size() < max_n && v6_added < 2; ++i) {
+        if (addrs[i].family != AF_INET6) continue;
+        bool dup48 = false;
+        for (const auto& c : chosen) {
+            if (c.family == AF_INET6 && std::memcmp(c.addr, addrs[i].addr, 6) == 0) {
+                dup48 = true;
+                break;
+            }
+        }
+        if (!dup48) {
+            chosen.push_back(addrs[i]);
+            used[i] = true;
+            ++v6_added;
+        }
+    }
+    // Pass 3: fill remaining slots with extra IPv4s (backup within same subnet)
+    for (size_t i = 0; i < addrs.size() && chosen.size() < max_n; ++i) {
+        if (!used[i] && addrs[i].family == AF_INET) {
+            chosen.push_back(addrs[i]);
+            used[i] = true;
+        }
+    }
+    // Pass 4: any remaining IPv6s
+    for (size_t i = 0; i < addrs.size() && chosen.size() < max_n; ++i) {
+        if (!used[i]) {
+            chosen.push_back(addrs[i]);
+            used[i] = true;
+        }
+    }
+    return chosen;
+}
+
+// Race non-blocking TCP connects across `candidates` using a single poll() loop.
+// Returns the first connected socket fd (lowest RTT) and closes all other sockets.
+int tcp_race_connect(const std::vector<dns::ResolvedAddr>& candidates,
+                     uint16_t port,
+                     int timeout_ms,
+                     dns::ResolvedAddr* out_winner,
+                     int* out_rtt_ms,
+                     int* out_last_err) {
+    struct Attempt {
+        int fd = -1;
+        dns::ResolvedAddr addr;
+        std::chrono::steady_clock::time_point started;
+        bool active = false;
+    };
+
+    std::vector<Attempt> attempts;
+    attempts.reserve(candidates.size());
+    int last_err = ETIMEDOUT;
+    int64_t deadline = steady_now_ms() + std::max(timeout_ms, 1);
+
+    auto close_all = [&](int keep_fd) {
+        for (auto& at : attempts) {
+            if (at.fd >= 0 && at.fd != keep_fd) {
+                ::close(at.fd);
+                at.fd = -1;
+            }
+        }
+    };
+
+    for (const auto& a : candidates) {
         struct sockaddr_storage ss{};
         socklen_t slen = 0;
-        if (a.family == AF_INET) {
-            auto* sin = reinterpret_cast<struct sockaddr_in*>(&ss);
-            sin->sin_family = AF_INET;
-            sin->sin_port = htons(port);
-            std::memcpy(&sin->sin_addr, a.addr, 4);
-            slen = sizeof(struct sockaddr_in);
-        } else if (a.family == AF_INET6) {
-            auto* sin6 = reinterpret_cast<struct sockaddr_in6*>(&ss);
-            sin6->sin6_family = AF_INET6;
-            sin6->sin6_port = htons(port);
-            std::memcpy(&sin6->sin6_addr, a.addr, 16);
-            slen = sizeof(struct sockaddr_in6);
-        } else {
-            continue;
-        }
-
+        if (!fill_addr_sockaddr(a, port, ss, slen)) continue;
         int fd = ::socket(a.family, SOCK_STREAM, 0);
         if (fd < 0) {
             last_err = errno;
@@ -244,40 +390,132 @@ int tcp_connect_timeout(const std::string& host, uint16_t port, int timeout_ms) 
         ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
         set_nonblocking(fd, true);
+        auto t0 = std::chrono::steady_clock::now();
         int c = ::connect(fd, reinterpret_cast<struct sockaddr*>(&ss), slen);
         if (c == 0) {
-            connected_fd = fd;
-            break;
+            if (out_winner) *out_winner = a;
+            if (out_rtt_ms) *out_rtt_ms = 1;
+            close_all(fd);
+            return fd;
         }
         if (errno == EINPROGRESS) {
-            int rem = remaining_ms(deadline);
-            if (rem <= 0) {
-                ::close(fd);
-                last_err = ETIMEDOUT;
-                break;
-            }
-            struct pollfd pfd{};
-            pfd.fd = fd;
-            pfd.events = POLLOUT;
-            int pr = ::poll(&pfd, 1, rem);
-            if (pr > 0) {
-                int so_err = 0;
-                socklen_t errlen = sizeof(so_err);
-                ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &errlen);
-                if (so_err == 0) {
-                    connected_fd = fd;
-                    break;
-                }
-                last_err = so_err;
-            } else if (pr == 0) {
-                last_err = ETIMEDOUT;
-            } else {
-                last_err = errno;
-            }
+            attempts.push_back(Attempt{fd, a, t0, true});
         } else {
             last_err = errno;
+            ::close(fd);
         }
-        ::close(fd);
+    }
+
+    while (true) {
+        std::vector<struct pollfd> pfds;
+        std::vector<size_t> map_idx;
+        pfds.reserve(attempts.size());
+        map_idx.reserve(attempts.size());
+        for (size_t i = 0; i < attempts.size(); ++i) {
+            if (attempts[i].active && attempts[i].fd >= 0) {
+                pfds.push_back({attempts[i].fd, POLLOUT, 0});
+                map_idx.push_back(i);
+            }
+        }
+        if (pfds.empty()) break;
+
+        int rem = remaining_ms(deadline);
+        if (rem <= 0) {
+            last_err = ETIMEDOUT;
+            break;
+        }
+        int pr = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), rem);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            last_err = errno;
+            break;
+        }
+        if (pr == 0) {
+            last_err = ETIMEDOUT;
+            break;
+        }
+
+        for (size_t k = 0; k < pfds.size(); ++k) {
+            if (pfds[k].revents == 0) continue;
+            auto& at = attempts[map_idx[k]];
+            int so_err = 0;
+            socklen_t errlen = sizeof(so_err);
+            ::getsockopt(at.fd, SOL_SOCKET, SO_ERROR, &so_err, &errlen);
+            if (so_err == 0) {
+                auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - at.started)
+                              .count();
+                int win_fd = at.fd;
+                if (out_winner) *out_winner = at.addr;
+                if (out_rtt_ms) *out_rtt_ms = static_cast<int>(dt < 1 ? 1 : dt);
+                close_all(win_fd);
+                return win_fd;
+            }
+            last_err = so_err;
+            ::close(at.fd);
+            at.fd = -1;
+            at.active = false;
+        }
+    }
+
+    close_all(-1);
+    if (out_last_err) *out_last_err = last_err;
+    return -1;
+}
+
+} // namespace
+
+int tcp_connect_timeout(const std::string& host, uint16_t port, int timeout_ms) {
+    int64_t deadline = steady_now_ms() + timeout_ms;
+
+    // Fast path: reuse the previously elected lowest-RTT IP for (host, port).
+    if (auto cached = FastestIpCache::instance().get(host, port)) {
+        auto t_conn = std::chrono::steady_clock::now();
+        int rtt_ms = 0;
+        int last_err = 0;
+        int fd = tcp_race_connect({*cached}, port, std::min(remaining_ms(deadline), 2500),
+                                  nullptr, &rtt_ms, &last_err);
+        if (fd >= 0) {
+            trace("net: tcp connect %s:%u -> %s (cached fastest) took %.1fms",
+                  host.c_str(), port, format_resolved_addr(*cached).c_str(),
+                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_conn).count());
+            return fd;
+        }
+        trace("net: cached fastest IP %s for %s failed, re-racing",
+              format_resolved_addr(*cached).c_str(), host.c_str());
+        dns::invalidate_host(host);
+    }
+
+    auto t_dns = std::chrono::steady_clock::now();
+    auto addrs = dns::resolve(host, std::min(remaining_ms(deadline), 5000));
+    trace("net: dns %s (%zu addr) took %.1fms", host.c_str(), addrs.size(),
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dns).count());
+    if (addrs.empty()) {
+        throw std::runtime_error("DNS 解析失败: " + host);
+    }
+
+    auto candidates = select_race_candidates(addrs, 6);
+    auto t_conn = std::chrono::steady_clock::now();
+    dns::ResolvedAddr winner{};
+    int rtt_ms = 0;
+    int last_err = ETIMEDOUT;
+    int connected_fd = tcp_race_connect(candidates, port, remaining_ms(deadline),
+                                        &winner, &rtt_ms, &last_err);
+
+    // Fallback: if all first-wave candidates failed and there are more IPs, try the rest.
+    if (connected_fd < 0 && addrs.size() > candidates.size() && remaining_ms(deadline) > 0) {
+        std::vector<dns::ResolvedAddr> rest;
+        for (const auto& a : addrs) {
+            bool already = false;
+            for (const auto& c : candidates) {
+                if (same_resolved_addr(a, c)) { already = true; break; }
+            }
+            if (!already) rest.push_back(a);
+        }
+        if (!rest.empty()) {
+            connected_fd = tcp_race_connect(rest, port, remaining_ms(deadline),
+                                            &winner, &rtt_ms, &last_err);
+        }
     }
 
     if (connected_fd < 0) {
@@ -286,7 +524,10 @@ int tcp_connect_timeout(const std::string& host, uint16_t port, int timeout_ms) 
         }
         throw std::runtime_error("连接服务器失败：" + std::string(std::strerror(last_err)));
     }
-    trace("net: tcp connect %s:%u took %.1fms", host.c_str(), port,
+
+    FastestIpCache::instance().put(host, port, winner);
+    trace("net: tcp race %s:%u (%zu candidates) won by %s in %.1fms",
+          host.c_str(), port, candidates.size(), format_resolved_addr(winner).c_str(),
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_conn).count());
     return connected_fd;
 }
@@ -300,63 +541,18 @@ int tcp_ping_ms(const std::string& host, uint16_t port, int timeout_ms) {
         auto addrs = dns::resolve(host, timeout_ms);
         if (addrs.empty()) return -1;
 
-        for (const auto& a : addrs) {
-            struct sockaddr_storage ss{};
-            socklen_t slen = 0;
-            if (a.family == AF_INET) {
-                auto* sin = reinterpret_cast<struct sockaddr_in*>(&ss);
-                sin->sin_family = AF_INET;
-                sin->sin_port = htons(port);
-                std::memcpy(&sin->sin_addr, a.addr, 4);
-                slen = sizeof(struct sockaddr_in);
-            } else if (a.family == AF_INET6) {
-                auto* sin6 = reinterpret_cast<struct sockaddr_in6*>(&ss);
-                sin6->sin6_family = AF_INET6;
-                sin6->sin6_port = htons(port);
-                std::memcpy(&sin6->sin6_addr, a.addr, 16);
-                slen = sizeof(struct sockaddr_in6);
-            } else {
-                continue;
-            }
-
-            int fd = ::socket(a.family, SOCK_STREAM, 0);
-            if (fd < 0) continue;
-
-            int one = 1;
-            ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-#ifdef SO_NOSIGPIPE
-            ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
-            set_nonblocking(fd, true);
-
-            auto t0 = std::chrono::steady_clock::now();
-            int c = ::connect(fd, reinterpret_cast<struct sockaddr*>(&ss), slen);
-            bool ok = false;
-            if (c == 0) {
-                ok = true;
-            } else if (errno == EINPROGRESS) {
-                int rem = remaining_ms(deadline);
-                if (rem > 0) {
-                    struct pollfd pfd{};
-                    pfd.fd = fd;
-                    pfd.events = POLLOUT;
-                    int pr = ::poll(&pfd, 1, rem);
-                    if (pr > 0) {
-                        int so_err = 0;
-                        socklen_t errlen = sizeof(so_err);
-                        ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &errlen);
-                        ok = (so_err == 0);
-                    }
-                }
-            }
-            auto t1 = std::chrono::steady_clock::now();
+        auto candidates = select_race_candidates(addrs, 6);
+        dns::ResolvedAddr winner{};
+        int rtt_ms = -1;
+        int last_err = 0;
+        int fd = tcp_race_connect(candidates, port, remaining_ms(deadline),
+                                  &winner, &rtt_ms, &last_err);
+        if (fd >= 0) {
             ::close(fd);
-
-            if (ok) {
-                auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
-                return static_cast<int>(ms < 1 ? 1 : ms);
-            }
-            if (remaining_ms(deadline) <= 0) break;
+            FastestIpCache::instance().put(host, port, winner);
+            trace("net: tcp ping %s:%u won by %s (%dms)",
+                  host.c_str(), port, format_resolved_addr(winner).c_str(), rtt_ms);
+            return rtt_ms;
         }
         return -1;
     } catch (...) {
@@ -758,34 +954,6 @@ std::vector<ResolvedAddr> lookup_hosts_cached(const std::string& lower_host) {
     return {};
 }
 
-std::optional<DnsAnswer> query_servers(const std::vector<ResolvedAddr>& servers,
-                                       std::string_view host,
-                                       uint16_t qtype,
-                                       int64_t deadline_ms) {
-    uint16_t txid = static_cast<uint16_t>(random_u64() & 0xFFFF);
-    auto q = build_query(txid, host, qtype);
-    if (q.empty()) return std::nullopt;
-
-    for (const auto& ns : servers) {
-        int rem = remaining_ms(deadline_ms);
-        if (rem <= 0) break;
-        int try_ms = std::min(rem, 1500);
-        auto ans = query_udp(ns, q, txid, try_ms);
-        if (ans && ans->truncated) {
-            int tcp_rem = remaining_ms(deadline_ms);
-            if (tcp_rem > 0) {
-                if (auto tcp_ans = query_tcp(ns, q, txid, std::min(tcp_rem, 2000))) {
-                    ans = std::move(tcp_ans);
-                }
-            }
-        }
-        if (ans.has_value() && (ans->rcode == 0 || ans->rcode == 3)) {
-            return ans;
-        }
-    }
-    return std::nullopt;
-}
-
 struct CacheEntry {
     std::vector<ResolvedAddr> addrs;
     std::chrono::steady_clock::time_point expires;
@@ -957,6 +1125,120 @@ std::vector<ResolvedAddr> parse_resolv_conf(std::string_view content) {
     return out;
 }
 
+bool is_non_public_ip(const ResolvedAddr& a) {
+    if (a.family == AF_INET) {
+        uint8_t b0 = a.addr[0], b1 = a.addr[1];
+        if (b0 == 0 || b0 == 10 || b0 == 127) return true;
+        if (b0 == 100 && (b1 >= 64 && b1 <= 127)) return true; // CGNAT / Tailscale
+        if (b0 == 169 && b1 == 254) return true;               // link-local
+        if (b0 == 172 && (b1 >= 16 && b1 <= 31)) return true;  // RFC1918
+        if (b0 == 192 && b1 == 168) return true;               // RFC1918
+        if (b0 == 198 && (b1 == 18 || b1 == 19)) return true;  // Surge/Clash fake-IP
+        return false;
+    }
+    if (a.family == AF_INET6) {
+        bool loopback = true;
+        for (int i = 0; i < 15; ++i) if (a.addr[i] != 0) loopback = false;
+        if (loopback && a.addr[15] == 1) return true;
+        if ((a.addr[0] & 0xFE) == 0xFC) return true; // fc00::/7 ULA
+        if (a.addr[0] == 0xFE && (a.addr[1] & 0xC0) == 0x80) return true; // fe80::/10
+        return false;
+    }
+    return false;
+}
+
+std::vector<ResolvedAddr> resolve_via_single_ns(const ResolvedAddr& ns,
+                                                const std::string& key,
+                                                uint16_t qtype,
+                                                int64_t deadline_ms,
+                                                uint32_t& out_ttl) {
+    std::string cur = key;
+    for (int hop = 0; hop < 4; ++hop) {
+        int rem = remaining_ms(deadline_ms);
+        if (rem <= 0) return {};
+        uint16_t txid = static_cast<uint16_t>(random_u64() & 0xFFFF);
+        auto q = build_query(txid, cur, qtype);
+        if (q.empty()) return {};
+        int try_ms = std::min(rem, 1200);
+        auto ans = query_udp(ns, q, txid, try_ms);
+        if (ans && ans->truncated) {
+            int tcp_rem = remaining_ms(deadline_ms);
+            if (tcp_rem > 0) {
+                if (auto tcp_ans = query_tcp(ns, q, txid, std::min(tcp_rem, 1500))) {
+                    ans = std::move(tcp_ans);
+                }
+            }
+        }
+        if (!ans || ans->rcode != 0) return {};
+        if (!ans->addrs.empty()) {
+            out_ttl = ans->min_ttl;
+            return ans->addrs;
+        }
+        if (!ans->cname.empty() && to_lower_ascii(ans->cname) != cur) {
+            cur = to_lower_ascii(ans->cname);
+            continue;
+        }
+        return {};
+    }
+    return {};
+}
+
+std::vector<ResolvedAddr> resolve_system_getaddrinfo(const std::string& host) {
+    std::vector<ResolvedAddr> out;
+    struct addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = nullptr;
+    if (::getaddrinfo(host.c_str(), nullptr, &hints, &res) == 0 && res) {
+        for (struct addrinfo* p = res; p != nullptr; p = p->ai_next) {
+            if (p->ai_family == AF_INET) {
+                auto* sin = reinterpret_cast<struct sockaddr_in*>(p->ai_addr);
+                ResolvedAddr a;
+                a.family = AF_INET;
+                std::memcpy(a.addr, &sin->sin_addr, 4);
+                out.push_back(a);
+            } else if (p->ai_family == AF_INET6) {
+                auto* sin6 = reinterpret_cast<struct sockaddr_in6*>(p->ai_addr);
+                ResolvedAddr a;
+                a.family = AF_INET6;
+                std::memcpy(a.addr, &sin6->sin6_addr, 16);
+                out.push_back(a);
+            }
+        }
+        ::freeaddrinfo(res);
+    }
+    return out;
+}
+
+void append_unique_addrs(std::vector<ResolvedAddr>& dst, const std::vector<ResolvedAddr>& src) {
+    for (const auto& a : src) {
+        bool dup = false;
+        for (const auto& e : dst) {
+            if (same_resolved_addr(a, e)) { dup = true; break; }
+        }
+        if (!dup) dst.push_back(a);
+    }
+}
+
+void clear_cache() {
+    {
+        auto& cache = DnsCache::instance();
+        std::lock_guard<std::mutex> lk(cache.mu);
+        cache.entries.clear();
+    }
+    FastestIpCache::instance().clear();
+}
+
+void invalidate_host(const std::string& host) {
+    std::string key = to_lower_ascii(host);
+    {
+        auto& cache = DnsCache::instance();
+        std::lock_guard<std::mutex> lk(cache.mu);
+        cache.entries.erase(key);
+    }
+    FastestIpCache::instance().invalidate_host(key);
+}
+
 std::vector<ResolvedAddr> resolve(const std::string& host, int timeout_ms) {
     if (auto ip = parse_ip_literal(host)) {
         return {*ip};
@@ -983,61 +1265,119 @@ std::vector<ResolvedAddr> resolve(const std::string& host, int timeout_ms) {
         }
     }
 
-    int64_t deadline = steady_now_ms() + timeout_ms;
-    auto servers = load_nameservers();
+    int64_t deadline = steady_now_ms() + std::max(timeout_ms, 500);
 
-    auto resolve_qtype = [&](uint16_t qtype, uint32_t& out_ttl) -> std::vector<ResolvedAddr> {
-        std::string cur = key;
-        for (int hop = 0; hop < 4; ++hop) {
-            auto ans = query_servers(servers, cur, qtype, deadline);
-            if (!ans) return {};
-            if (!ans->addrs.empty()) {
-                out_ttl = ans->min_ttl;
-                return ans->addrs;
-            }
-            if (!ans->cname.empty() && to_lower_ascii(ans->cname) != cur) {
-                cur = to_lower_ascii(ans->cname);
-                continue;
-            }
-            return {};
+    // Build a diverse set of DNS servers so users on non-ECS resolvers (like 1.1.1.1)
+    // still receive geo-optimal CDN edge IPs alongside their system resolver's results.
+    std::vector<ResolvedAddr> dns_servers;
+    auto add_ns = [&](const ResolvedAddr& ns) {
+        for (const auto& e : dns_servers) {
+            if (same_resolved_addr(e, ns)) return;
         }
-        return {};
+        dns_servers.push_back(ns);
     };
+    // ECS-capable public resolvers (Google + Alibaba)
+    if (auto g = parse_ip_literal("8.8.8.8")) add_ns(*g);
+    if (auto ali = parse_ip_literal("223.5.5.5")) add_ns(*ali);
+    // Include first nameserver from /etc/resolv.conf (important on static Linux / local ISP DNS)
+    auto conf_ns = load_nameservers();
+    if (!conf_ns.empty()) add_ns(conf_ns.front());
 
-    uint32_t ttl = 60;
-    auto addrs = resolve_qtype(kTypeA, ttl);
-    if (addrs.empty()) {
-        addrs = resolve_qtype(kTypeAaaa, ttl);
+    struct MergeState {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::vector<ResolvedAddr> sys_addrs;
+        std::vector<ResolvedAddr> pub_addrs;
+        uint32_t min_ttl = 300;
+        bool have_ttl = false;
+        size_t completed = 0;
+        size_t total = 0;
+        bool any_result = false;
+    };
+    auto st = std::make_shared<MergeState>();
+    st->total = 1 + dns_servers.size();
+
+    // Source 0: System resolver (getaddrinfo -> mDNSResponder on macOS; respects VPN/proxy fake-IP)
+    std::thread([st, host]() {
+        auto res = resolve_system_getaddrinfo(host);
+        {
+            std::lock_guard<std::mutex> lk(st->mu);
+            st->sys_addrs = std::move(res);
+            if (!st->sys_addrs.empty()) st->any_result = true;
+            st->completed++;
+        }
+        st->cv.notify_all();
+    }).detach();
+
+    // Sources 1..N: Direct UDP queries to ECS-capable public DNS + resolv.conf NS
+    int64_t udp_deadline = std::min(deadline, steady_now_ms() + 1500);
+    for (const auto& ns : dns_servers) {
+        std::thread([st, ns, key, udp_deadline]() {
+            uint32_t ttl = 300;
+            auto res = resolve_via_single_ns(ns, key, kTypeA, udp_deadline, ttl);
+            if (res.empty()) {
+                res = resolve_via_single_ns(ns, key, kTypeAaaa, udp_deadline, ttl);
+            }
+            {
+                std::lock_guard<std::mutex> lk(st->mu);
+                if (!res.empty()) {
+                    append_unique_addrs(st->pub_addrs, res);
+                    st->min_ttl = st->have_ttl ? std::min(st->min_ttl, ttl) : ttl;
+                    st->have_ttl = true;
+                    st->any_result = true;
+                }
+                st->completed++;
+            }
+            st->cv.notify_all();
+        }).detach();
     }
 
-    if (addrs.empty()) {
-        struct addrinfo hints{};
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        struct addrinfo* res = nullptr;
-        if (::getaddrinfo(host.c_str(), nullptr, &hints, &res) == 0 && res) {
-            for (struct addrinfo* p = res; p != nullptr; p = p->ai_next) {
-                if (p->ai_family == AF_INET) {
-                    auto* sin = reinterpret_cast<struct sockaddr_in*>(p->ai_addr);
-                    ResolvedAddr a;
-                    a.family = AF_INET;
-                    std::memcpy(a.addr, &sin->sin_addr, 4);
-                    addrs.push_back(a);
-                } else if (p->ai_family == AF_INET6) {
-                    auto* sin6 = reinterpret_cast<struct sockaddr_in6*>(p->ai_addr);
-                    ResolvedAddr a;
-                    a.family = AF_INET6;
-                    std::memcpy(a.addr, &sin6->sin6_addr, 16);
-                    addrs.push_back(a);
+    // Wait for all sources to finish, or up to 350ms after the first valid result arrives
+    // (so a blocked resolver like 8.8.8.8 in China never stalls startup).
+    std::vector<ResolvedAddr> addrs;
+    uint32_t ttl = 300;
+    {
+        std::unique_lock<std::mutex> lk(st->mu);
+        int rem0 = remaining_ms(deadline);
+        if (rem0 > 0) {
+            st->cv.wait_for(lk, std::chrono::milliseconds(rem0), [&]() {
+                return st->any_result || st->completed >= st->total;
+            });
+        }
+        if (st->any_result && st->completed < st->total) {
+            // If system DNS already returned a private/fake-IP (e.g. proxy TUN 198.18.x.x),
+            // don't wait for public resolvers at all.
+            bool sys_private = false;
+            for (const auto& a : st->sys_addrs) {
+                if (is_non_public_ip(a)) { sys_private = true; break; }
+            }
+            if (!sys_private) {
+                int extra_ms = std::min(remaining_ms(deadline), 350);
+                if (extra_ms > 0) {
+                    st->cv.wait_for(lk, std::chrono::milliseconds(extra_ms), [&]() {
+                        return st->completed >= st->total;
+                    });
                 }
             }
-            ::freeaddrinfo(res);
+        }
+
+        bool sys_private = false;
+        for (const auto& a : st->sys_addrs) {
+            if (is_non_public_ip(a)) { sys_private = true; break; }
+        }
+        if (sys_private) {
+            addrs = st->sys_addrs;
             ttl = 60;
+        } else {
+            append_unique_addrs(addrs, st->sys_addrs);
+            append_unique_addrs(addrs, st->pub_addrs);
+            ttl = st->have_ttl ? st->min_ttl : 300;
         }
     }
 
     if (!addrs.empty()) {
-        uint32_t clamped = std::clamp<uint32_t>(ttl, 30, 3600);
+        // Cache for 5–10 min (cleared on system wake / connection failure) so normal dictations pay 0ms DNS.
+        uint32_t clamped = std::clamp<uint32_t>(ttl, 300, 600);
         std::lock_guard<std::mutex> lk(cache.mu);
         cache.entries[key] = CacheEntry{
             addrs,

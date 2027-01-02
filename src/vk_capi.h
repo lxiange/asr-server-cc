@@ -29,6 +29,9 @@ void vk_ctx_set_model(vk_ctx_t* ctx, const char* model);
 // Enable or disable the background keep-warm loop.
 void vk_ctx_set_keepwarm(vk_ctx_t* ctx, bool enabled);
 
+// Enable or disable upstream server-side text polishing (supported on WeType, Qwen, Doubao).
+void vk_ctx_set_polish(vk_ctx_t* ctx, bool enabled);
+
 // Notify the context that macOS woke from sleep: sweeps dead pooled sockets and re-prewarms.
 void vk_ctx_on_wake(vk_ctx_t* ctx);
 

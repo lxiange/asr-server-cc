@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <mutex>
 #include <poll.h>
 #include <stdexcept>
@@ -18,12 +19,85 @@ namespace vk {
 
 namespace {
 
-static constexpr const char* kWsUrl = "wss://frontier-audio-ime-ws.doubao.com/ocean/api/v1/ws";
+static constexpr const char* kCandidateHosts[] = {
+    "audio.doubao.com",
+    "sami.bytedance.com",
+    "frontier-audio-ime-ws.doubao.com",
+};
+static constexpr const char* kWsPath = "/ocean/api/v1/ws";
 static constexpr int64_t kOk = 20000000;
 static constexpr const char* kAppKey = "OrnqKvSSrs";
 static constexpr uint64_t kFirst = 1;
 static constexpr uint64_t kMiddle = 3;
 static constexpr uint64_t kLast = 9;
+static constexpr auto kWarmRefreshAge = std::chrono::seconds(90);
+static constexpr auto kWarmMaxAge = std::chrono::seconds(120);
+static constexpr auto kKeepalivePingInterval = std::chrono::seconds(15);
+static constexpr auto kHostCacheTtl = std::chrono::seconds(600);
+
+struct BestHostCache {
+    std::mutex mu;
+    std::string host;
+    std::chrono::steady_clock::time_point expires{};
+
+    static BestHostCache& instance() {
+        static BestHostCache c;
+        return c;
+    }
+};
+
+std::pair<std::string, int> race_doubao_hosts(int timeout_ms) {
+    constexpr size_t kN = sizeof(kCandidateHosts) / sizeof(kCandidateHosts[0]);
+    int rtts[kN];
+    std::vector<std::thread> workers;
+    workers.reserve(kN);
+    for (size_t i = 0; i < kN; ++i) {
+        rtts[i] = -1;
+        workers.emplace_back([i, timeout_ms, &rtts]() {
+            rtts[i] = net::tcp_ping_ms(kCandidateHosts[i], 443, timeout_ms);
+        });
+    }
+    for (auto& w : workers) w.join();
+
+    int best_rtt = -1;
+    std::string best = kCandidateHosts[0];
+    for (size_t i = 0; i < kN; ++i) {
+        if (rtts[i] >= 0 && (best_rtt < 0 || rtts[i] < best_rtt)) {
+            best_rtt = rtts[i];
+            best = kCandidateHosts[i];
+        }
+    }
+    if (best_rtt >= 0) {
+        auto& c = BestHostCache::instance();
+        std::lock_guard<std::mutex> lk(c.mu);
+        c.host = best;
+        c.expires = std::chrono::steady_clock::now() + kHostCacheTtl;
+        trace("doubao: best host elected -> %s (%dms)", best.c_str(), best_rtt);
+    }
+    return {best, best_rtt};
+}
+
+std::string resolve_doubao_host() {
+    auto& c = BestHostCache::instance();
+    {
+        std::lock_guard<std::mutex> lk(c.mu);
+        if (!c.host.empty() && std::chrono::steady_clock::now() < c.expires) {
+            return c.host;
+        }
+    }
+    return race_doubao_hosts(2000).first;
+}
+
+size_t doubao_pool_target() {
+    static const size_t n = []() -> size_t {
+        if (const char* v = std::getenv("VK_DOUBAO_WARM_POOL"); v && v[0] != '\0') {
+            int parsed = std::atoi(v);
+            return static_cast<size_t>(std::clamp(parsed, 1, 4));
+        }
+        return 2;
+    }();
+    return n;
+}
 
 struct RejectedError : public std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -286,19 +360,61 @@ void expect_event(net::WsClient& ws, std::string_view event) {
     }
 }
 
+std::unique_ptr<net::WsClient> open_doubao_ws(const DoubaoDevice& device) {
+    std::string primary = resolve_doubao_host();
+    std::vector<std::string> order;
+    order.push_back(primary);
+    for (const char* h : kCandidateHosts) {
+        if (primary != h) order.emplace_back(h);
+    }
+
+    std::exception_ptr last_exc;
+    for (const auto& host : order) {
+        try {
+            std::string url = "wss://" + host + kWsPath + "?aid=401734&device_id=" + device.did;
+            auto ws = net::WsClient::connect(
+                url,
+                {{"User-Agent", device.phone.ua()}, {"proto-version", "v2"}, {"x-custom-keepalive", "true"}},
+                5000);
+            if (host != primary) {
+                auto& c = BestHostCache::instance();
+                std::lock_guard<std::mutex> lk(c.mu);
+                c.host = host;
+                c.expires = std::chrono::steady_clock::now() + kHostCacheTtl;
+                trace("doubao: failed over to host %s", host.c_str());
+            }
+            return std::make_unique<net::WsClient>(std::move(ws));
+        } catch (...) {
+            last_exc = std::current_exception();
+            trace("doubao: ws connect to %s failed, trying fallback host", host.c_str());
+        }
+    }
+    if (last_exc) std::rethrow_exception(last_exc);
+    throw std::runtime_error("豆包连接失败");
+}
+
 std::string run_session(std::shared_ptr<audio::AudioChannel> audio_ch,
                         const PartialFn& partial,
+                        bool enable_threepass,
+                        std::function<std::unique_ptr<net::WsClient>(const std::string&)> take_warm_ws,
+                        std::function<void()> trigger_rewarm,
                         std::vector<std::vector<int16_t>>* recorded_frames = nullptr) {
     audio::Lead lead(std::move(audio_ch));
     auto device = DoubaoDevice::load();
     trace("doubao: device loaded");
     std::string rid = uuid_v4();
-    std::string url = std::string(kWsUrl) + "?aid=401734&device_id=" + device.did;
-    auto ws = net::WsClient::connect(
-        url,
-        {{"User-Agent", device.phone.ua()}, {"proto-version", "v2"}, {"x-custom-keepalive", "true"}},
-        5000);
-    net::pool::prewarm("frontier-audio-ime-ws.doubao.com");  // ready for a back-to-back request
+
+    bool reused = false;
+    std::unique_ptr<net::WsClient> ws_ptr;
+    if (take_warm_ws) {
+        ws_ptr = take_warm_ws(device.did);
+        reused = (ws_ptr != nullptr);
+    }
+    trace("doubao: ws ready (warm=%d)", reused ? 1 : 0);
+    if (trigger_rewarm) trigger_rewarm();
+    if (!ws_ptr) {
+        ws_ptr = open_doubao_ws(device);
+    }
 
     Json sess_cfg = Json::object({
         {"audio_info", Json::object({{"channel", int64_t(1)}, {"format", "speech_opus"}, {"sample_rate", int64_t(16000)}})},
@@ -308,25 +424,43 @@ std::string run_session(std::shared_ptr<audio::AudioChannel> audio_ch,
             {"app_name", "oime"},
             {"cell_compress_rate", int64_t(8)},
             {"did", device.did},
-            {"enable_asr_threepass", false},
+            {"enable_asr_threepass", enable_threepass},
             {"enable_asr_twopass", true},
             {"input_mode", "stream"},
         })},
     });
     std::string sess_str = sess_cfg.dump();
 
-    try {
+    auto start_on = [&](net::WsClient& conn) {
         // Pipelined: both requests go out back to back and the server answers them in order,
         // saving one round trip (~200ms) versus waiting for TaskStarted first.
-        ws.send_binary(make_request(kAppKey, "StartTask", "", {}, rid, 0), 10000);
-        ws.send_binary(make_request(kAppKey, "StartSession", sess_str, {}, rid, 0), 10000);
-        expect_event(ws, "TaskStarted");
-        expect_event(ws, "SessionStarted");
+        conn.send_binary(make_request(kAppKey, "StartTask", "", {}, rid, 0), 10000);
+        conn.send_binary(make_request(kAppKey, "StartSession", sess_str, {}, rid, 0), 10000);
+        expect_event(conn, "TaskStarted");
+        expect_event(conn, "SessionStarted");
+    };
+
+    try {
+        start_on(*ws_ptr);
         trace("doubao: session started");
-    } catch (...) {
-        DoubaoDevice::reset();
-        throw;
+    } catch (const std::exception& e) {
+        if (reused) {
+            trace("doubao: warm ws start failed (%s), reopening fresh ws", e.what());
+            ws_ptr->close();
+            ws_ptr = open_doubao_ws(device);
+            try {
+                start_on(*ws_ptr);
+                trace("doubao: session started (fresh retry)");
+            } catch (...) {
+                DoubaoDevice::reset();
+                throw;
+            }
+        } else {
+            DoubaoDevice::reset();
+            throw;
+        }
     }
+    net::WsClient& ws = *ws_ptr;
 
     DoubaoTranscript transcript;
     bool finished = false;
@@ -440,9 +574,105 @@ std::string run_session(std::shared_ptr<audio::AudioChannel> audio_ch,
 
 } // namespace
 
+DoubaoEngine::DoubaoEngine() = default;
+DoubaoEngine::~DoubaoEngine() {
+    join_warm();
+}
+
+int DoubaoEngine::ping_best_host_ms(int timeout_ms) {
+    return race_doubao_hosts(timeout_ms > 0 ? timeout_ms : 3000).second;
+}
+
+void DoubaoEngine::reset_best_host() {
+    auto& c = BestHostCache::instance();
+    std::lock_guard<std::mutex> lk(c.mu);
+    c.host.clear();
+    c.expires = {};
+}
+
+void DoubaoEngine::clear_warm() {
+    std::lock_guard<std::mutex> lk(mu_);
+    warm_.clear();
+}
+
+std::unique_ptr<net::WsClient> DoubaoEngine::take_warm(const std::string& expected_did) {
+    while (true) {
+        WarmWs entry;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (warm_.empty()) return nullptr;
+            entry = std::move(warm_.back());
+            warm_.pop_back();
+        }
+        auto age = std::chrono::steady_clock::now() - entry.created;
+        if (entry.ws && entry.did == expected_did && age < kWarmMaxAge && entry.ws->idle_check()) {
+            return std::move(entry.ws);
+        }
+        trace("doubao: discarding warm ws (age %.0fms)",
+              std::chrono::duration<double, std::milli>(age).count());
+    }
+}
+
 void DoubaoEngine::prewarm() {
-    DoubaoDevice::load();
-    net::pool::prewarm("frontier-audio-ime-ws.doubao.com");
+    auto device = DoubaoDevice::load();
+    const size_t target = doubao_pool_target();
+    size_t need = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto now = std::chrono::steady_clock::now();
+        for (auto it = warm_.begin(); it != warm_.end();) {
+            if (!it->ws || it->did != device.did || now - it->created >= kWarmRefreshAge) {
+                it = warm_.erase(it);
+                continue;
+            }
+            if (!it->ws->idle_check()) {
+                trace("doubao: warm ws closed by server, dropping");
+                it = warm_.erase(it);
+                continue;
+            }
+            if (now - it->last_ping >= kKeepalivePingInterval) {
+                try {
+                    it->ws->send_ping(5000);
+                    it->last_ping = now;
+                    trace("doubao: keepalive ping");
+                } catch (...) {
+                    it = warm_.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+        }
+        size_t have = warm_.size() + opening_;
+        if (have >= target) return;
+        need = target - have;
+        opening_ += need;
+    }
+
+    auto open_one = [this, device, target]() {
+        std::unique_ptr<net::WsClient> ws;
+        try {
+            ws = open_doubao_ws(device);
+        } catch (const std::exception& e) {
+            trace("doubao: warm ws open failed: %s", e.what());
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        if (opening_ > 0) --opening_;
+        if (ws) {
+            auto now = std::chrono::steady_clock::now();
+            warm_.push_back(WarmWs{std::move(ws), device.did, now, now});
+            while (warm_.size() > target) warm_.pop_front();
+            trace("doubao: warm ws ready (pool=%zu/%zu)", warm_.size(), target);
+        }
+    };
+
+    if (need == 1) {
+        open_one();
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve(need);
+        for (size_t i = 0; i < need; ++i) workers.emplace_back(open_one);
+        for (auto& w : workers) w.join();
+    }
 }
 
 std::string DoubaoTranscript::result() const {
@@ -504,11 +734,15 @@ std::string DoubaoEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Par
     } rewarm{this};
 
     const bool streaming = audio_ch->is_streaming();
+    const bool enable_threepass = polish_.load(std::memory_order_relaxed);
     std::vector<std::vector<int16_t>> kept;
+    auto take_fn = [this](const std::string& did) { return take_warm(did); };
+    auto rewarm_fn = [this]() { prewarm_async(); };
     try {
-        return run_session(audio_ch, partial, &kept);
+        return run_session(audio_ch, partial, enable_threepass, take_fn, rewarm_fn, &kept);
     } catch (const RejectedError& rej) {
         DoubaoDevice::reset();
+        clear_warm();
 
         // Drain any remaining frames not yet read from audio_ch and replay with a new device.
         auto replay_ch = std::make_shared<audio::AudioChannel>(0, streaming);
@@ -528,7 +762,7 @@ std::string DoubaoEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Par
         });
 
         try {
-            std::string res = run_session(replay_ch, partial, nullptr);
+            std::string res = run_session(replay_ch, partial, enable_threepass, nullptr, rewarm_fn, nullptr);
             stop_replay.store(true, std::memory_order_relaxed);
             replay_ch->cancel();
             audio_ch->cancel();
@@ -540,6 +774,7 @@ std::string DoubaoEngine::run(std::shared_ptr<audio::AudioChannel> audio_ch, Par
             audio_ch->cancel();
             if (replay.joinable()) replay.join();
             DoubaoDevice::reset();
+            clear_warm();
             throw std::runtime_error(std::string(rej.what()) + "；换设备重试：" + e2.what());
         }
     }
