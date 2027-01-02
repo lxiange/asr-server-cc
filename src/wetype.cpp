@@ -151,7 +151,11 @@ struct WeTypeEngine::Client {
         net::WsProbeTarget t;
         t.url = std::string("wss://") + kHost + "/";
         t.headers = {{"Sec-WebSocket-Protocol", "wxws_pb"}};
-        t.extra_dns_hosts = {"oversea.wetype.weixin.qq.com", "sh.wetype.weixin.qq.com"};
+        // Respect Tencent's GeoDNS for wetype.weixin.qq.com: overseas users resolve to
+        // oversea.wetype.weixin.qq.com (Tencent Cloud Global Accelerator, ~7ms TCP, 0% loss),
+        // while Mainland China users resolve to sh.wetype.weixin.qq.com automatically.
+        // Do NOT force sh.wetype.weixin.qq.com for overseas users, as cross-Pacific public
+        // internet to Shanghai suffers packet-loss stalls on long voice streams.
         if (auto win = net::race_ws_origin({t}, timeout_ms, 6)) {
             auto c = std::make_unique<Client>();
             c->ws = std::move(win->ws);
@@ -269,7 +273,7 @@ struct WeTypeEngine::Client {
         outer.m(1, inner);
         auto compressed = crypto::snappy::compress(outer.data.data(), outer.data.size());
         auto body = aes_enc(key32(), compressed.data(), compressed.size());
-        auto r = roundtrip("/api_v2", body, kCmdVoice, "2", "");
+        auto r = roundtrip("/api_v2", body, kCmdVoice, "2", "", 6000);
         if (r.status != 200 || r.body.empty()) {
             throw std::runtime_error("微信语音请求失败 " + std::to_string(r.status));
         }
@@ -308,9 +312,10 @@ struct WeTypeEngine::Client {
                     const std::vector<uint8_t>& body,
                     uint64_t cmd,
                     const std::string& compress,
-                    const std::string& token) {
+                    const std::string& token,
+                    int io_timeout_ms = 8000) {
         try {
-            return roundtrip_inner(path, body, cmd, compress, token);
+            return roundtrip_inner(path, body, cmd, compress, token, io_timeout_ms);
         } catch (...) {
             dead = true;
             throw;
@@ -321,7 +326,8 @@ struct WeTypeEngine::Client {
                           const std::vector<uint8_t>& body,
                           uint64_t cmd,
                           const std::string& compress,
-                          const std::string& token) {
+                          const std::string& token,
+                          int io_timeout_ms) {
         bool dh = (cmd == kCmdDh);
         bool gen_uin = (cmd == kCmdUin);
         if (!(dh || gen_uin)) {
@@ -386,9 +392,9 @@ struct WeTypeEngine::Client {
 
         pb::PBuf frame;
         frame.v(1, 0).v(2, 0).v(3, task_id).m(5, http);
-        ws.send_binary(frame.data, 15000);
+        ws.send_binary(frame.data, io_timeout_ms);
 
-        auto raw = ws.recv(15000);
+        auto raw = ws.recv(io_timeout_ms);
         auto top = pb::parse(raw);
         auto f4 = top.bytes(4);
         pb::Fields fields = f4.has_value() ? pb::parse(*f4) : pb::Fields{};

@@ -2711,6 +2711,8 @@ std::optional<WsRaceResult> race_ws_origin(const std::vector<WsProbeTarget>& tar
         uint16_t port = 443;
         dns::ResolvedAddr addr{};
         int ping_rtt_ms = -1;
+        int min_ping_ms = -1;
+        int max_ping_ms = -1;
     };
     struct RaceState {
         std::mutex mu;
@@ -2744,17 +2746,31 @@ std::optional<WsRaceResult> race_ws_origin(const std::vector<WsProbeTarget>& tar
                 int rem = remaining_ms(deadline);
                 if (rem > 100) {
                     auto ws = WsClient::connect_addr(url, c.addr, hdrs, rem);
-                    int p1 = ws.ping_rtt_ms(std::min(remaining_ms(deadline), 2000));
-                    if (p1 >= 0) {
-                        int best_ping = p1;
-                        int rem2 = remaining_ms(deadline);
-                        if (rem2 > p1 + 250) {
-                            int p2 = ws.ping_rtt_ms(std::min(rem2, 1500));
-                            if (p2 >= 0) best_ping = std::min(best_ping, p2);
+                    // Send up to 3 WS Pings and score by worst-of-N (max) RTT so lossy
+                    // cross-ocean direct routes with packet-loss spikes cannot beat a
+                    // slightly slower but zero-loss dedicated backbone / CDN edge.
+                    int min_p = -1;
+                    int max_p = -1;
+                    int ok_pings = 0;
+                    bool failed_ping = false;
+                    for (int k = 0; k < 3; ++k) {
+                        int r = remaining_ms(deadline);
+                        if (k > 0 && r < (max_p + 250)) break;
+                        int p = ws.ping_rtt_ms(std::min(r, 2000));
+                        if (p < 0) {
+                            failed_ping = true;
+                            break;
                         }
+                        min_p = (min_p < 0) ? p : std::min(min_p, p);
+                        max_p = (max_p < 0) ? p : std::max(max_p, p);
+                        ok_pings++;
+                    }
+                    if (!failed_ping && ok_pings > 0) {
                         out.ok = true;
                         out.ws = std::move(ws);
-                        out.ping_rtt_ms = best_ping;
+                        out.min_ping_ms = min_p;
+                        out.max_ping_ms = max_p;
+                        out.ping_rtt_ms = max_p;
                     } else {
                         ws.close();
                     }
@@ -2769,8 +2785,9 @@ std::optional<WsRaceResult> race_ws_origin(const std::vector<WsProbeTarget>& tar
                     drop_now = true;
                 } else {
                     if (out.ok) {
-                        trace("net: ws origin probe %s (%s) pong=%dms",
-                              out.host.c_str(), format_resolved_addr(out.addr).c_str(), out.ping_rtt_ms);
+                        trace("net: ws origin probe %s (%s) pong=%d/%dms (min/max)",
+                              out.host.c_str(), format_resolved_addr(out.addr).c_str(),
+                              out.min_ping_ms, out.max_ping_ms);
                         st->any_ok = true;
                     }
                     st->outcomes[idx] = std::move(out);
@@ -2784,9 +2801,8 @@ std::optional<WsRaceResult> race_ws_origin(const std::vector<WsProbeTarget>& tar
         }).detach();
     }
 
-    // Wait for first successful WS Pong, then allow a 700ms window for other fast nodes
-    // (e.g. CN direct vs US West CDN) to finish their Pings so we compare true origin RTT
-    // without blocking on dead/stalled IPs.
+    // Wait for first successful WS Pong, then allow a 900ms window for other fast nodes
+    // to finish their 3-ping stability check without blocking on dead/stalled IPs.
     {
         std::unique_lock<std::mutex> lk(st->mu);
         int rem0 = remaining_ms(deadline);
@@ -2796,7 +2812,7 @@ std::optional<WsRaceResult> race_ws_origin(const std::vector<WsProbeTarget>& tar
             });
         }
         if (st->any_ok && st->completed < st->total) {
-            int extra = std::min(remaining_ms(deadline), 700);
+            int extra = std::min(remaining_ms(deadline), 900);
             if (extra > 0) {
                 st->cv.wait_for(lk, std::chrono::milliseconds(extra), [&]() {
                     return st->completed >= st->total;
